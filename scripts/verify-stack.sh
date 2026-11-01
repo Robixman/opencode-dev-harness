@@ -78,6 +78,53 @@ compose exec -T --user harness "$SERVICE" sh -c '
 '
 echo "marker survived: $MARKER"
 
+echo "== git transport"
+sh -n scripts/docker-entrypoint.sh
+if ! grep -q 'git-credential-openchamber' scripts/docker-entrypoint.sh ||
+  ! grep -q 'binding/transport' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the git auto-bind hook" >&2
+  exit 1
+fi
+echo "entrypoint git auto-bind hook present"
+
+if ! grep -q 'HARNESS_SMALL_MODEL' scripts/docker-entrypoint.sh ||
+  ! grep -q 'agents.title.model' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the small-model default hook" >&2
+  exit 1
+fi
+echo "entrypoint small-model hook present"
+
+auth_rc=0
+compose exec -T --user harness "$SERVICE" sh -c 'test -f "$HOME/.config/openchamber/github-auth.json"' || auth_rc=$?
+if [ "$auth_rc" -gt 1 ]; then
+  echo "git transport: could not inspect the container (exit $auth_rc)" >&2
+  exit 1
+fi
+if [ "$auth_rc" -eq 1 ]; then
+  echo "git transport: no GitHub account connected, skipping"
+else
+  if ! compose exec -T --user harness "$SERVICE" sh -c '
+    rc=0
+    for dir in /workspace /workspace/*/; do
+      [ -d "$dir/.git" ] || continue
+      helper="$(git -C "$dir" config --local --get-all credential.helper 2>/dev/null || true)"
+      case "$helper" in
+        *git-credential-openchamber*)
+          echo "bound: $dir"
+          ;;
+        *)
+          echo "UNBOUND: $dir — open the Git panel and assign the GitHub identity (or restart the container for auto-bind)"
+          rc=1
+          ;;
+      esac
+    done
+    exit "$rc"
+  '; then
+    echo "git transport: bind the repos above to the GitHub identity" >&2
+    exit 1
+  fi
+fi
+
 echo
 echo "ALL CHECKS PASSED"
 echo "Open the UI on the port from HARNESS_PORT in .env and sign in with OPENCHAMBER_UI_PASSWORD."

@@ -10,6 +10,12 @@ ARG OPENCHAMBER_VERSION=2.5.3
 ARG OMO_SLIM_VERSION=3.0.6
 ARG OMO_SLIM_PRESET=openai
 ARG BUN_VERSION=1.4.4
+# Default small model baked into the seed config (session titles + background
+# tasks). Without it OpenChamber tier-scans the session provider, which is
+# where `gpt-6-luna` came from. Runtime `HARNESS_SMALL_MODEL*` env vars
+# (compose) can still override this per start via the entrypoint.
+ARG HARNESS_SMALL_MODEL=opencode-go/muse-spark-1.3-contributor
+ARG HARNESS_SMALL_MODEL_VARIANT=low
 
 LABEL org.opencontainers.image.title="ai-harness" \
       org.opencontainers.image.description="OpenCode + OpenChamber + oh-my-opencode-slim in one container"
@@ -102,7 +108,8 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
       fi; \
     fi \
  && if [ -f /opt/harness/seed/opencode/opencode.json ]; then \
-      jq '.autoupdate = false' /opt/harness/seed/opencode/opencode.json >/tmp/seed-opencode.json \
+       SMALL_PROVIDER="${HARNESS_SMALL_MODEL%%/*}"; SMALL_NAME="${HARNESS_SMALL_MODEL#*/}"; \
+      jq --arg provider "$SMALL_PROVIDER" --arg model "$SMALL_NAME" --arg variant "$HARNESS_SMALL_MODEL_VARIANT" '.autoupdate = false | .agents.title.model = {providerID: $provider, model: $model, variant: $variant}' /opt/harness/seed/opencode/opencode.json >/tmp/seed-opencode.json \
       && mv /tmp/seed-opencode.json /opt/harness/seed/opencode/opencode.json; \
     fi \
  && rm -rf /opt/harness/install-home /opt/harness/seed/opencode/*.bak /opt/harness/seed/opencode/.*write-lock \

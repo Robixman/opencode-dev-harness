@@ -209,10 +209,38 @@ sessions.
   no identity yet), or configure it later from inside the container:
   `docker compose exec --user harness harness git config --global user.email …`.
   OpenChamber also has a git identities setting that writes the same file.
+- **Git push after connecting GitHub**: `git push` over HTTPS may stop with
+  `could not read Username for 'https://github.com'` (or
+  `No such device or address`) when a repository is not yet bound to your
+  GitHub account. The token is fine: OpenChamber stores it in the persisted
+  data dir (`./data/home/.config/openchamber/github-auth.json`), and the
+  credential helper is written per repository into that repo's `.git/config`
+  (`credential.helper` + `credential.useHttpPath`), never baked into the image.
+  On start the container auto-binds workspace repositories to the connected
+  GitHub account once it is healthy, so a push works shortly after boot. Both
+  the binding and each repo's `.git/config` live in bind mounts, so this
+  survives rebuilds and `docker compose down`.
+  If a repo is still unbound, open the **Git** panel and assign the GitHub
+  identity (same transport binding), or restart the container and check
+  `docker compose logs harness | grep '[git-autobind]'`. Re-run
+  `./scripts/verify-stack.sh` to confirm every top-level workspace repo reports
+  `bound`; it skips that check when no GitHub account is connected. The SSH key
+  the entrypoint logs only matters for `git@github.com:` remotes — HTTPS pushes
+  use the helper above.
 - **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai`, `opencode-go`,
   or this repo's `default-go`)
   is baked into the image seed. On an existing
   install, switch presets with `/preset` or by editing `oh-my-opencode-slim.json`.
+- **Small model (session titles + background tasks)**:
+  `HARNESS_SMALL_MODEL` / `HARNESS_SMALL_MODEL_VARIANT` in `.env`
+  (defaults: `opencode-go/muse-spark-1.3-contributor`, `low`). Baked into the
+  image seed (`agents.title.model`) and enforced on every container start —
+  both the OpenCode title agent and OpenChamber's **Settings → Sessions →
+  Small Model** override — so editing `.env` and running
+  `docker compose up -d` applies without a rebuild. Without it, OpenChamber
+  tier-scans the session provider for a flash/luna/haiku model, which is where
+  `gpt-6-luna` came from. To manage the small model from the UI instead, leave
+  `HARNESS_SMALL_MODEL` empty.
 - **Extra environment variables** (API tokens, proxies): add them under
   `services.harness.environment` in `docker-compose.yml`, or use OpenChamber's
   **Settings → General → Environment variables** so they persist in

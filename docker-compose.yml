@@ -10,6 +10,8 @@ services:
         OMO_SLIM_VERSION: ${OMO_SLIM_VERSION:-3.0.6}
         OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-openai}
         BUN_VERSION: ${BUN_VERSION:-1.4.4}
+        HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
+        HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
     image: ai-harness:${HARNESS_IMAGE_TAG:-local}
     container_name: ${HARNESS_CONTAINER_NAME:-ai-harness}
     init: true
@@ -35,6 +37,11 @@ services:
       # Optional commit identity for git inside the workspace (set in .env).
       GIT_USER_NAME: ${GIT_USER_NAME:-}
       GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
+      # Small model for session titles + background tasks (set in .env).
+      # Without it OpenChamber tier-scans the session provider, which is
+      # where `gpt-6-luna` came from.
+      HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
+      HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
       TZ: ${TZ:-UTC}
       HARNESS_WORKSPACE_DIR: /workspace
       # Optional: address used in pairing links/QR codes when the auto-detected
