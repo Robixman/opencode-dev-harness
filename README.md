@@ -31,7 +31,7 @@ and version bumps never lose config, provider logins or sessions.
 ## Requirements
 
 - Docker Engine with the Compose v2 plugin (`docker compose version`)
-- ~2.5 GB free disk for the image, network access for the first build and for the
+- ~2 GB free disk for the image, network access for the first build and for the
   first start (npm packages are fetched then)
 - Linux host recommended. macOS/Windows work through Docker Desktop, but file
   ownership options (`PUID`/`PGID`) matter less there.

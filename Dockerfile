@@ -51,12 +51,29 @@ RUN userdel -r node >/dev/null 2>&1 || true \
 # CLI packages, pinned by build arg so updates are deliberate.
 # Bun is included because the oh-my-opencode-slim docs and OpenChamber's
 # project runtime use `bun`/`bunx`; OpenCode itself embeds its own runtime.
+# Size note: @opencode/cli and @ast-grep ship one native binary per platform
+# as optionalDependencies. npm installs every linux-x64 variant (it cannot
+# tell glibc/musl or baseline apart), so the tail of the install step removes
+# the variants this image never executes. Safe to re-run after version bumps:
+# rm -rf ignores names that no longer exist, and the build-time smoke tests
+# below fail the build if pruning ever removes a live binary.
 RUN npm install --global --no-fund --no-audit \
       "bun@${BUN_VERSION}" \
       "@opencode/cli@${OPENCODE_VERSION}" \
       "@openchamber/web@${OPENCHAMBER_VERSION}" \
       "oh-my-opencode-slim@${OMO_SLIM_VERSION}" \
- && npm cache clean --force
+ && npm cache clean --force \
+ && rm -rf /root/.npm /tmp/* /var/tmp/* \
+ && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-baseline \
+          /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-musl \
+          /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-baseline-musl \
+ && ln -f /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep \
+          /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli/ast-grep \
+ && ln -f /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli-linux-x64-gnu/sg \
+          /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli/sg \
+ && opencode --version \
+ && node -e "require('/usr/local/lib/node_modules/@openchamber/web/node_modules/yaml/dist/index.js')" \
+ && /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli/ast-grep --version
 
 # Generate the oh-my-opencode-slim starter config at build time. The entrypoint
 # copies it into a fresh config volume and never overwrites existing files.

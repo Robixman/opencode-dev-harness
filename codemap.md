@@ -6,7 +6,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 
 ## Design
 
-- **Pinned-version image build**: four build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`, `OMO_SLIM_VERSION`, `BUN_VERSION`) are installed globally with npm in one layer, so tool versions are coupled to the image and never self-update (`autoupdate = false` patched into the seed config with `jq`).
+- **Pinned-version image build**: four build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`, `OMO_SLIM_VERSION`, `BUN_VERSION`) are installed globally with npm in one layer, so tool versions are coupled to the image and never self-update (`autoupdate = false` patched into the seed config with `jq`). The same layer deletes unused native-binary platform variants (npm installs every linux-x64 `@opencode/cli` build; only the glibc one is linked into `bin/`) and build-time smoke tests fail the build if pruning ever removes a live binary.
 - **Seed vs. state separation**: the image generates a starter OpenCode/oh-my-opencode-slim config at build time into `/opt/harness/seed/opencode` under a throwaway `HOME`; the entrypoint copies it with `cp -a -n` into the bind-mounted home. Existing files are never overwritten.
 - **Bind-mount state model**: no named volumes. `./data/home` → `/home/harness` and `./workspace` → `/workspace` carry all mutable state, making `down`/`up` and rebuilds non-destructive.
 - **Privilege-drop entrypoint**: PID 1 starts as root only to reconcile UID/GID (`PUID`/`PGID`) and ownership, then re-execs itself via `setpriv` as the unprivileged `harness` user.

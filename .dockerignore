@@ -1,6 +1,13 @@
 .git
 .gitignore
 .env
-data
-workspace
+data/
+workspace/
 README.md
+codemap.md
+scripts/codemap.md
+.slim/
+# Only the starter preset is COPY'd into the seed; the rest of the
+# agent workspace must not enter the build context.
+.opencode/*
+!.opencode/oh-my-opencode-slim.json
