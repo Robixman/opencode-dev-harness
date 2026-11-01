@@ -1,0 +1,11 @@
+# Local secrets
+.env
+
+# Persisted harness state (contains auth tokens and session data)
+data/
+
+# Default bind-mounted work directory
+workspace/
+
+# Codemap generator cache (regenerated locally, holds absolute host paths)
+.slim/
