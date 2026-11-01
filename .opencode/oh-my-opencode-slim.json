@@ -11,8 +11,8 @@
         ]
       },
       "oracle": {
-        "model": "opencode-go/glm-5.3",
-        "variant": "high",
+        "model": "opencode-go/glm-5.2",
+        "variant": "max",
         "skills": [
           "simplify"
         ]
