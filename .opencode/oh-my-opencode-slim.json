@@ -1,0 +1,48 @@
+{
+  "$schema": "https://unpkg.com/oh-my-opencode-slim@latest/oh-my-opencode-slim.schema.json",
+  "preset": "default-go",
+  "presets": {
+    "default-go": {
+      "orchestrator": {
+        "model": "opencode-go/muse-spark-1.3-contributor",
+        "variant": "high",
+        "skills": [
+          "*"
+        ]
+      },
+      "oracle": {
+        "model": "opencode-go/glm-5.3",
+        "variant": "high",
+        "skills": [
+          "simplify"
+        ]
+      },
+      "explorer": {
+        "model": [
+          "opencode/deepseek-v4.1-flash-free",
+          {
+            "id": "opencode-go/deepseek-v4.1-flash",
+            "variant": "low"
+          }
+        ],
+        "variant": "low",
+        "skills": []
+      },
+      "designer": {
+        "model": "opencode-go/muse-spark-1.3-contributor",
+        "variant": "high",
+        "skills": []
+      },
+      "fixer": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "skills": []
+      },
+      "observer": {
+        "model": "opencode-go/beam-free",
+        "variant": "low",
+        "skills": []
+      }
+    }
+  }
+}

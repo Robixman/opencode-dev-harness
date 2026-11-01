@@ -72,10 +72,13 @@ docker compose logs -f harness
    point it at `/workspace`. The host directory bound there is
    `HARNESS_WORKSPACE` in `.env`.
 
-3. **Pick models for the agents.** oh-my-opencode-slim ships with two generated
-   presets (`openai`, `opencode-go`); the installer's default is active. Edit
-   `./data/home/.config/opencode/oh-my-opencode-slim.json`, set `"preset"` to
-   the one you want and adjust each agent's `model`. Inside a session you can
+3. **Pick models for the agents.** This checkout pins the `default-go`
+   preset in `.opencode/oh-my-opencode-slim.json` (orchestrator:
+   Muse Spark 1.3, explorer: DeepSeek V4.1 Flash free + paid fallback),
+   which overrides the container default. The installer still seeds
+   `openai`/`opencode-go` presets into
+   `./data/home/.config/opencode/oh-my-opencode-slim.json`; adjust either
+   file and set `"preset"` to the one you want. Inside a session you can
    also switch presets with `/preset <name>`. Restart the container after
    editing the file directly:
 
@@ -193,7 +196,9 @@ sessions.
 - **oh-my-opencode-slim config**:
   `./data/home/.config/opencode/oh-my-opencode-slim.json`. Background subagents
   and keyless websearch are enabled through container environment variables, so
-  they work without shell startup files.
+  they work without shell startup files. The repo's
+  `.opencode/oh-my-opencode-slim.json` pins the `default-go` preset for this
+  checkout and takes precedence over the container file.
 - **OpenChamber data**: `./data/home/.config/openchamber`. Moving it is not
   needed; it is inside the persisted home.
 - **UI password**: change `OPENCHAMBER_UI_PASSWORD` in `.env`, then
@@ -255,6 +260,7 @@ credentials. Treat it like a shell account.
 ├── .env.example                # ports, paths, UID/GID, pinned versions
 ├── scripts/docker-entrypoint.sh
 ├── scripts/verify-stack.sh     # post-build acceptance + persistence check
+├── .opencode/oh-my-opencode-slim.json  # project preset (default-go), overrides container default
 ├── data/home/                  # created on first run (gitignored)
 └── workspace/                  # default work directory (gitignored)
 ```
