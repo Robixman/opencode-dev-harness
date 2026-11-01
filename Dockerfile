@@ -61,10 +61,29 @@ RUN npm install --global --no-fund --no-audit \
 # Generate the oh-my-opencode-slim starter config at build time. The entrypoint
 # copies it into a fresh config volume and never overwrites existing files.
 # A throwaway HOME keeps the runtime home clean during the build.
+# The installer only ships its built-in presets (openai, opencode-go): a custom
+# OMO_SLIM_PRESET such as default-go is installed via the openai base, then
+# merged in from the repo's project preset file below.
+COPY .opencode/oh-my-opencode-slim.json /opt/harness/project-preset.json
 RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
+ && case "${OMO_SLIM_PRESET}" in \
+      openai|opencode-go) INSTALL_PRESET="${OMO_SLIM_PRESET}";; \
+      *) INSTALL_PRESET=openai;; \
+    esac \
  && HOME=/opt/harness/install-home \
     OPENCODE_CONFIG_DIR=/opt/harness/seed/opencode \
-    oh-my-opencode-slim install --no-tui --background-subagents=yes --preset="${OMO_SLIM_PRESET}" \
+    oh-my-opencode-slim install --no-tui --background-subagents=yes --preset="${INSTALL_PRESET}" \
+ && if [ "${OMO_SLIM_PRESET}" != "${INSTALL_PRESET}" ]; then \
+      PRESET_NAME="$(jq -r .preset /opt/harness/project-preset.json)"; \
+      if [ "${PRESET_NAME}" = "${OMO_SLIM_PRESET}" ]; then \
+        jq --slurpfile p /opt/harness/project-preset.json \
+          '.presets[$p[0].preset] = $p[0].presets[$p[0].preset] | .preset = $p[0].preset' \
+          /opt/harness/seed/opencode/oh-my-opencode-slim.json >/tmp/seed-slim.json \
+        && mv /tmp/seed-slim.json /opt/harness/seed/opencode/oh-my-opencode-slim.json; \
+      else \
+        echo "WARNING: unsupported OMO_SLIM_PRESET=${OMO_SLIM_PRESET}; seed keeps ${INSTALL_PRESET}" >&2; \
+      fi; \
+    fi \
  && if [ -f /opt/harness/seed/opencode/opencode.json ]; then \
       jq '.autoupdate = false' /opt/harness/seed/opencode/opencode.json >/tmp/seed-opencode.json \
       && mv /tmp/seed-opencode.json /opt/harness/seed/opencode/opencode.json; \

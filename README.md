@@ -75,9 +75,9 @@ docker compose logs -f harness
 3. **Pick models for the agents.** This checkout pins the `default-go`
    preset in `.opencode/oh-my-opencode-slim.json` (orchestrator:
    Muse Spark 1.3, explorer: DeepSeek V4.1 Flash free + paid fallback),
-   which overrides the container default. The installer still seeds
-   `openai`/`opencode-go` presets into
-   `./data/home/.config/opencode/oh-my-opencode-slim.json`; adjust either
+   which overrides the container default. The image seed carries the
+   `OMO_SLIM_PRESET` preset (`openai`, `opencode-go`, or this repo's
+   `default-go`); adjust either
    file and set `"preset"` to the one you want. Inside a session you can
    also switch presets with `/preset <name>`. Restart the container after
    editing the file directly:
@@ -209,8 +209,9 @@ sessions.
   no identity yet), or configure it later from inside the container:
   `docker compose exec --user harness harness git config --global user.email …`.
   OpenChamber also has a git identities setting that writes the same file.
-- **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai` or `opencode-go`)
-  only affects the seed written into a fresh `data/home`. On an existing
+- **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai`, `opencode-go`,
+  or this repo's `default-go`)
+  is baked into the image seed. On an existing
   install, switch presets with `/preset` or by editing `oh-my-opencode-slim.json`.
 - **Extra environment variables** (API tokens, proxies): add them under
   `services.harness.environment` in `docker-compose.yml`, or use OpenChamber's
