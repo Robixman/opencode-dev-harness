@@ -8,6 +8,11 @@
         "variant": "high",
         "skills": [
           "*"
+        ],
+        "mcps": [
+          "*",
+          "!context7",
+          "!gh_grep"
         ]
       },
       "oracle": {
@@ -26,7 +31,11 @@
           }
         ],
         "variant": "low",
-        "skills": []
+        "skills": [],
+        "mcps": [
+          "context7",
+          "gh_grep"
+        ]
       },
       "designer": {
         "model": "opencode-go/muse-spark-1.3-contributor",

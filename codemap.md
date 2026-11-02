@@ -1,48 +1,61 @@
-# opencode-dev-harness/
+# opencode-dev-harness/ — Master Entry Point
 
 ## Responsibility
 
-Packaging and operations repository for a single-container AI coding harness. It owns the **image definition**, **Compose service contract**, **environment schema**, and **acceptance verification** for a stack that bundles OpenCode (`@opencode/cli`), OpenChamber (`@openchamber/web`), the oh-my-opencode-slim orchestration plugin, and Bun. It contains no application code: its deliverables are an OCI image, a running container, and a persisted host-side state directory.
+Packaging and operations repository for a single-container AI coding harness. It owns the **OCI image definition**, **Compose service contract**, **environment schema**, **seed agent preset**, and **acceptance verification** for a stack that bundles OpenCode (`@opencode/cli`), OpenChamber (`@openchamber/web`), the oh-my-opencode-slim orchestration plugin, and Bun. It contains no application code: its deliverables are a pinned image, a running `harness` container, and bind-mounted host state.
 
 ## Design
 
-- **Pinned-version image build**: four build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`, `OMO_SLIM_VERSION`, `BUN_VERSION`) are installed globally with npm in one layer, so tool versions are coupled to the image and never self-update (`autoupdate = false` patched into the seed config with `jq`). The same layer deletes unused native-binary platform variants (npm installs every linux-x64 `@opencode/cli` build; only the glibc one is linked into `bin/`) and build-time smoke tests fail the build if pruning ever removes a live binary.
-- **Seed vs. state separation**: the image generates a starter OpenCode/oh-my-opencode-slim config at build time into `/opt/harness/seed/opencode` under a throwaway `HOME`; the entrypoint copies it with `cp -a -n` into the bind-mounted home. Existing files are never overwritten.
-- **Bind-mount state model**: no named volumes. `./data/home` → `/home/harness` and `./workspace` → `/workspace` carry all mutable state, making `down`/`up` and rebuilds non-destructive.
+- **Pinned-version image build**: `OPENCODE_VERSION`, `OPENCHAMBER_VERSION`, `OMO_SLIM_VERSION`, `BUN_VERSION`, `OMO_SLIM_PRESET`, `HARNESS_SMALL_MODEL`, and `HARNESS_SMALL_MODEL_VARIANT` are build args; the four CLIs are installed globally in one npm layer, so tool versions are coupled to the image and never self-update (`autoupdate = false` patched into the seed with `jq`).
+- **Native-binary pruning**: npm installs every linux-x64 variant of `@opencode/cli` and `@ast-grep`; the install layer deletes the baseline/musl builds it never executes and hardlinks the glibc `ast-grep`/`sg` binaries into the platform-agnostic path. Build-time smoke tests (`opencode --version`, `node -e require(...yaml)`, `ast-grep --version`) fail the build if pruning removes a live binary.
+- **Seed vs. state separation**: the image generates a starter OpenCode + oh-my-opencode-slim config at build time into `/opt/harness/seed/opencode` under a throwaway `HOME`. The entrypoint copies it with `cp -a -n` into the bind-mounted home; existing files are never overwritten.
+- **Preset composition**: the installer only ships `openai` and `opencode-go`; a custom preset (`default-go` in `seed/project-preset.json`) is installed over the `openai` base, then merged into the seed with a `jq --slurpfile` transform. Unsupported names fall back with a warning.
+- **Small-model pinning**: `HARNESS_SMALL_MODEL`/`_VARIANT` are baked into the seed's `agents.title.model` and re-applied on every start to both `opencode.json` and OpenChamber's session settings, preventing OpenChamber's flash/luna/haiku tier scan.
+- **Bind-mount state model**: no named volumes. `${HARNESS_DATA_DIR:-./data/home}` → `/home/harness` and `${HARNESS_WORKSPACE:-./workspace}` → `/workspace` carry all mutable state, making `down`/`up` and rebuilds non-destructive.
 - **Privilege-drop entrypoint**: PID 1 starts as root only to reconcile UID/GID (`PUID`/`PGID`) and ownership, then re-execs itself via `setpriv` as the unprivileged `harness` user.
-- **Fail-closed configuration**: Compose interpolation makes `OPENCHAMBER_UI_PASSWORD` mandatory (`:?`), and `OPENCHAMBER_CONFIG_DIR` is deliberately left unset to avoid OpenCode loading the same config directory twice (it treats the variable as an *additional* layer).
-- **Pull-based health contract**: the container is healthy only when `http://127.0.0.1:3000/health` returns OK, which `verify-stack.sh` polls via `docker inspect` health status.
+- **Fail-closed configuration**: Compose interpolation makes `OPENCHAMBER_UI_PASSWORD` mandatory (`:?`); `OPENCODE_CONFIG_DIR` is deliberately left unset to avoid OpenCode loading the same directory twice (it treats the variable as an *additional* config layer).
+- **Pull-based health contract**: the container is healthy only when `http://127.0.0.1:3000/health` returns OK; Compose polls it every 30s and `verify-stack.sh` reads the resulting health status via `docker inspect`.
+- **Declarative build context**: `.dockerignore` excludes the agent workspace (`.opencode/` skills are dev-only for this repo), secrets, state dirs, docs, and codemaps; `seed/` stays in the context as image content.
 
 ## Flow
 
-1. **Build** (`Dockerfile`): `node:24-bookworm-slim` → apt runtime tooling → create `harness` user (UID/GID 1000) → `npm -g` install the four pinned packages → run `oh-my-opencode-slim install --no-tui --background-subagents=yes --preset=$OMO_SLIM_PRESET` into the seed dir and disable autoupdate → copy `scripts/docker-entrypoint.sh` to `/usr/local/bin/harness-entrypoint`.
-2. **Start** (`docker-entrypoint.sh`): root phase normalizes group/user IDs, repairs `/home/harness` ownership using the `$APP_HOME/.harness-owner` marker, takes over a root-owned workspace, then `setpriv` re-exec. User phase exports `HOME`/XDG dirs, creates config/state/cache/SSH dirs, seeds missing config, writes a default `.gitconfig` (`safe.directory = *`), optionally sets git identity from `GIT_USER_NAME`/`GIT_USER_EMAIL`, generates an ed25519 key, and finally `exec openchamber serve --host $OPENCHAMBER_HOST --port $OPENCHAMBER_PORT --foreground`.
-3. **Runtime**: OpenChamber supervises `opencode serve` on `127.0.0.1:4096`; only port `3000` is published. Compose healthcheck polls `/health` every 30s.
-4. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → `up -d` → wait for `healthy` (90 × 2s) → print tool versions and assert seed files exist → write `/home/harness/.harness-verify` → `down` + `up` → assert the marker and config survived.
-5. **Rebuild path**: edit pinned versions in `.env` → `docker compose up -d --build`; bind-mounted state is preserved because the entrypoint only fills gaps.
+1. **Build** (`Dockerfile`): `node:24-bookworm-slim` → apt runtime tooling (no C toolchain; native bindings are prebuilt) → replace the `node` user with `harness` (UID/GID 1000) → `npm -g` install the four pinned packages and prune unused native variants → run `oh-my-opencode-slim install --no-tui --background-subagents=yes --preset=…` into the seed dir, optionally merge the project preset, patch `autoupdate=false` and `agents.title.model`, then `chown` to `harness` → copy `scripts/docker-entrypoint.sh` to `/usr/local/bin/harness-entrypoint`.
+2. **Start — root phase** (`docker-entrypoint.sh`): default `PUID`/`PGID`, renumber the `harness` group/user, repair `/home/harness` ownership using the `$APP_HOME/.harness-owner` marker, adopt a root-owned workspace (mount point only), then `setpriv` re-exec.
+3. **Start — user phase**: export `HOME`/XDG dirs and `OPENCHAMBER_DATA_DIR`; create config/state/cache/SSH dirs; seed missing config (`cp -a -n`); pin the small model in `opencode.json` and OpenChamber settings; write a default `.gitconfig` (`safe.directory = *`), optionally set git identity from `GIT_USER_NAME`/`GIT_USER_EMAIL`, generate an ed25519 key; launch a background GitHub auto-bind job; finally `exec openchamber serve --host $OPENCHAMBER_HOST --port $OPENCHAMBER_PORT --foreground`.
+4. **Runtime**: OpenChamber supervises `opencode serve` on `127.0.0.1:4096`; only port `3000` is published. The auto-bind job logs in to the local UI, binds every top-level workspace repository to the connected GitHub account (credential helper written per repo), and logs under `[harness][git-autobind]`.
+5. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → `up -d` → wait for `healthy` (90 × 2s) → assert tool versions and seed files → write `/home/harness/.harness-verify` → `down` + `up` → assert marker/config survived → when a GitHub account is connected, assert each top-level workspace repo reports `bound`.
+6. **Rebuild path**: edit pins/preset/small model in `.env` → `docker compose up -d --build`; bind-mounted state is preserved because the entrypoint only fills gaps.
 
 ## Integration
 
-- **`Dockerfile`** ↔ **`docker-compose.yml`**: every `ARG` has a matching `${VAR:-default}` build arg.
-- **`docker-compose.yml`** ↔ **`.env`**: all host knobs (`HARNESS_PORT`, `HARNESS_DATA_DIR`, `HARNESS_WORKSPACE`, `PUID`, `PGID`, `HARNESS_IMAGE_TAG`, `HARNESS_CONTAINER_NAME`, `GIT_USER_*`, `TZ`, `OPENCHAMBER_LAN_URL`) are interpolated; `.env.example` documents the schema.
-- **`docker-entrypoint.sh`** ↔ image: reads the baked seed at `/opt/harness/seed/opencode`, the binaries installed globally by npm, and `HARNESS_WORKSPACE_DIR` from Compose.
-- **`scripts/verify-stack.sh`** ↔ Compose: drives `docker compose` as its only interface, uses the `harness` service name and the healthcheck, and exits non-zero on any failed assertion (`set -eu`).
-- **Consumers**: operators/agents entering the container via `docker compose exec --user harness harness <cmd>`; OpenChamber UI clients on `HARNESS_PORT`; external CI or humans invoking `scripts/verify-stack.sh` as the acceptance gate.
-- **Out of scope but referenced**: `/workspace` project content, `./data/home` secrets (`auth.json`, `opencode.db`, SSH key), and the oh-my-opencode-slim config surface documented in `README.md`.
+- **`Dockerfile`** ↔ **`docker-compose.yml`**: every `ARG` has a matching `${VAR:-default}` build arg; the Compose `image:` tag is derived from `HARNESS_IMAGE_TAG`.
+- **`Dockerfile`** ↔ **`seed/project-preset.json`**: the seed preset file is copied to `/opt/harness/project-preset.json` and merged only when `OMO_SLIM_PRESET` matches its `preset` key. It is image content, not project-level OpenCode config — `.opencode/` holds only dev-only skills for working on this repo.
+- **`docker-compose.yml`** ↔ **`.env`**: all host knobs (`HARNESS_PORT`, `HARNESS_DATA_DIR`, `HARNESS_WORKSPACE`, `PUID`, `PGID`, `HARNESS_IMAGE_TAG`, `HARNESS_CONTAINER_NAME`, `GIT_USER_*`, `HARNESS_SMALL_MODEL*`, `TZ`, `OPENCHAMBER_LAN_URL`) are interpolated; `.env.example` documents the schema and `.env` is gitignored.
+- **`docker-entrypoint.sh`** ↔ image: consumes the baked seed at `/opt/harness/seed/opencode`, the globally installed CLIs, `HARNESS_WORKSPACE_DIR`, `HARNESS_SMALL_MODEL*`, and `PUID`/`PGID`; exposes the container as PID 1 for Docker signal semantics.
+- **`scripts/verify-stack.sh`** ↔ Compose: drives `docker compose` as its only interface, targets service `harness`, reads the healthcheck, and exits non-zero on any failed assertion (`set -eu`).
+- **Consumers**: operators/agents entering via `docker compose exec --user harness harness <cmd>`; OpenChamber UI clients on `HARNESS_PORT`; CI or humans invoking `scripts/verify-stack.sh` as the acceptance gate.
+- **Out of scope but referenced**: gitignored runtime state (`data/`, `workspace/`, `.slim/`), provider credentials and sessions inside `./data/home`, and the oh-my-opencode-slim config surface documented in `README.md`.
 
 ## Repository Directory Map
 
 | Directory | Responsibility | Link |
 |-----------|----------------|------|
-| `./` (root) | Image definition, Compose service contract, environment schema, operator documentation | this file |
-| `scripts/` | Container entrypoint (process supervision, privilege drop, first-run seeding) and post-build acceptance/persistence verification | [View Map](scripts/codemap.md) |
+| `./` (root) | Image definition, Compose service contract, environment schema, seed preset, operator documentation | this file |
+| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap) and post-build acceptance/persistence verification | [View Map](scripts/codemap.md) |
+| `seed/` | Image seed inputs: `default-go` orchestration preset (orchestrator/specialist model matrix) merged into the image at build time | no sub-map (single preset file) |
+| `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
 
 ### Root Assets
 
 | File | Role |
 |---|---|
-| `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, generated seed config, entrypoint wiring. |
-| `docker-compose.yml` | Single `harness` service: build args, mandatory UI password, bind mounts, `host.docker.internal`, `/health` healthcheck. |
-| `.env.example` | Documented schema for ports, paths, UID/GID, pins, git identity, optional LAN URL. |
-| `README.md` | Operator guide: quick start, first-run provider auth, persistence table, operations, troubleshooting, security. |
-| `.gitignore` / `.dockerignore` | Keep secrets (`.env`, `data/`, `workspace/`) out of git and the build context. |
+| `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
+| `docker-compose.yml` | Single `harness` service: build args, mandatory UI password, bind mounts, `host.docker.internal`, `/health` healthcheck, `init`/restart policy. |
+| `.env.example` | Documented schema for port, bind paths, UID/GID, image tag, pins, preset, small model, git identity, optional LAN URL. |
+| `README.md` | Operator guide: quick start, first-run provider auth, persistence table, GitHub HTTPS auto-bind, operations, security, troubleshooting. |
+| `.gitignore` | Excludes secrets and state from version control: `.env`, `data/`, `workspace/`, `.slim/`. |
+| `.dockerignore` | Keeps git metadata, secrets, state, docs, codemaps, and `.opencode/` out of the build context; `seed/` stays in. |
+| `AGENTS.md` | Agent onboarding pointer: read this codemap before working, then the relevant folder map. |
+| `seed/project-preset.json` | `default-go` preset: orchestrator, oracle, explorer, designer, fixer, observer model/variant/skill/MCP matrix. |
+| `.opencode/skills/` | Project skills (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`) loaded by the orchestrator. |
+| `codemap.md` | This master entry point: repo-wide responsibility, design, flow, integration, and directory routing. |

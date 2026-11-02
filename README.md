@@ -72,13 +72,13 @@ docker compose logs -f harness
    point it at `/workspace`. The host directory bound there is
    `HARNESS_WORKSPACE` in `.env`.
 
-3. **Pick models for the agents.** This checkout pins the `default-go`
-   preset in `.opencode/oh-my-opencode-slim.json` (orchestrator:
-   Muse Spark 1.3, explorer: DeepSeek V4.1 Flash free + paid fallback),
-   which overrides the container default. The image seed carries the
-   `OMO_SLIM_PRESET` preset (`openai`, `opencode-go`, or this repo's
-   `default-go`); adjust either
-   file and set `"preset"` to the one you want. Inside a session you can
+3. **Pick models for the agents.** The image seed carries the
+   `OMO_SLIM_PRESET` preset (`openai`, `opencode-go`, or the `default-go`
+   seed preset in `seed/project-preset.json`); set `"preset"` to the one
+   you want and rebuild. This checkout no longer ships a project-level
+   preset, so local work on the harness itself uses the container default
+   (orchestrator: Muse Spark 1.3, explorer: DeepSeek V4.1 Flash free + paid
+   fallback, when `default-go` is selected). Inside a session you can
    also switch presets with `/preset <name>`. Restart the container after
    editing the file directly:
 
@@ -196,9 +196,9 @@ sessions.
 - **oh-my-opencode-slim config**:
   `./data/home/.config/opencode/oh-my-opencode-slim.json`. Background subagents
   and keyless websearch are enabled through container environment variables, so
-  they work without shell startup files. The repo's
-  `.opencode/oh-my-opencode-slim.json` pins the `default-go` preset for this
-  checkout and takes precedence over the container file.
+  they work without shell startup files. The `default-go` seed preset
+  (`seed/project-preset.json`) is merged into that container file at
+  build time when `OMO_SLIM_PRESET=default-go`.
 - **OpenChamber data**: `./data/home/.config/openchamber`. Moving it is not
   needed; it is inside the persisted home.
 - **UI password**: change `OPENCHAMBER_UI_PASSWORD` in `.env`, then
@@ -228,7 +228,7 @@ sessions.
   the entrypoint logs only matters for `git@github.com:` remotes — HTTPS pushes
   use the helper above.
 - **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai`, `opencode-go`,
-  or this repo's `default-go`)
+  or `default-go` from `seed/project-preset.json`)
   is baked into the image seed. On an existing
   install, switch presets with `/preset` or by editing `oh-my-opencode-slim.json`.
 - **Small model (session titles + background tasks)**:
@@ -289,7 +289,8 @@ credentials. Treat it like a shell account.
 ├── .env.example                # ports, paths, UID/GID, pinned versions
 ├── scripts/docker-entrypoint.sh
 ├── scripts/verify-stack.sh     # post-build acceptance + persistence check
-├── .opencode/oh-my-opencode-slim.json  # project preset (default-go), overrides container default
+├── seed/project-preset.json    # default-go preset merged into the image seed
+├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)
 ├── data/home/                  # created on first run (gitignored)
 └── workspace/                  # default work directory (gitignored)
 ```

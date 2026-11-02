@@ -9,3 +9,7 @@ workspace/
 
 # Codemap generator cache (regenerated locally, holds absolute host paths)
 .slim/
+
+# BEGIN oh-my-opencode-slim clonedeps
+.slim/clonedeps/repos/
+# END oh-my-opencode-slim clonedeps

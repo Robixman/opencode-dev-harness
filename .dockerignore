@@ -7,7 +7,7 @@ README.md
 codemap.md
 scripts/codemap.md
 .slim/
-# Only the starter preset is COPY'd into the seed; the rest of the
-# agent workspace must not enter the build context.
-.opencode/*
-!.opencode/oh-my-opencode-slim.json
+# The agent workspace (.opencode/skills are dev-only for this repo) must not
+# enter the build context. The seed preset is image content and lives in
+# seed/, which stays in the context.
+.opencode/

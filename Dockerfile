@@ -6,7 +6,7 @@
 FROM node:24-bookworm-slim
 
 ARG OPENCODE_VERSION=2.2.5
-ARG OPENCHAMBER_VERSION=2.5.3
+ARG OPENCHAMBER_VERSION=2.6.0
 ARG OMO_SLIM_VERSION=3.0.6
 ARG OMO_SLIM_PRESET=openai
 ARG BUN_VERSION=1.4.4
@@ -86,8 +86,11 @@ RUN npm install --global --no-fund --no-audit \
 # A throwaway HOME keeps the runtime home clean during the build.
 # The installer only ships its built-in presets (openai, opencode-go): a custom
 # OMO_SLIM_PRESET such as default-go is installed via the openai base, then
-# merged in from the repo's project preset file below.
-COPY .opencode/oh-my-opencode-slim.json /opt/harness/project-preset.json
+# merged in from the seed preset file below. The file lives in seed/ (not
+# .opencode/) on purpose: it is image content, not this repo's own agent
+# config. Project skills under .opencode/skills are dev-only and never baked
+# into the image.
+COPY seed/project-preset.json /opt/harness/project-preset.json
 RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
  && case "${OMO_SLIM_PRESET}" in \
       openai|opencode-go) INSTALL_PRESET="${OMO_SLIM_PRESET}";; \
