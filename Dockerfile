@@ -123,6 +123,12 @@ ENV HOME=/home/harness
 COPY scripts/docker-entrypoint.sh /usr/local/bin/harness-entrypoint
 RUN chmod 755 /usr/local/bin/harness-entrypoint
 
+# Preset-switcher OpenChamber extension (rail panel). Copied last so edits to
+# the extension sources only invalidate this layer, never the CLI install or
+# seed layers above. The entrypoint folder-installs it from this exact path on
+# every start, so an image update refreshes the extension in place.
+COPY --chown=harness:harness extensions/preset-switcher /opt/harness/extensions/preset-switcher
+
 # OPENCODE_CONFIG_DIR is intentionally not set: OpenCode would treat it as an
 # extra config directory on top of ~/.config/opencode. That path is the global
 # config dir, so leaving it unset avoids loading the same files twice.

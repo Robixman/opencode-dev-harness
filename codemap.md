@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Packaging and operations repository for a single-container AI coding harness. It owns the **OCI image definition**, **Compose service contract**, **environment schema**, **seed agent preset**, and **acceptance verification** for a stack that bundles OpenCode (`@opencode/cli`), OpenChamber (`@openchamber/web`), the oh-my-opencode-slim orchestration plugin, and Bun. It contains no application code: its deliverables are a pinned image, a running `harness` container, and bind-mounted host state.
+Packaging and operations repository for a single-container AI coding harness. It owns the **OCI image definition**, **Compose service contract**, **environment schema**, **seed agent preset**, **Preset Switcher rail panel**, and **acceptance verification** for a stack that bundles OpenCode (`@opencode/cli`), OpenChamber (`@openchamber/web`), the oh-my-opencode-slim orchestration plugin, and Bun. It contains no application code besides the bundled OpenChamber guest extension: its deliverables are a pinned image, a running `harness` container, and bind-mounted host state.
 
 ## Design
 
@@ -40,9 +40,10 @@ Packaging and operations repository for a single-container AI coding harness. It
 
 | Directory | Responsibility | Link |
 |-----------|----------------|------|
-| `./` (root) | Image definition, Compose service contract, environment schema, seed preset, operator documentation | this file |
-| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap) and post-build acceptance/persistence verification | [View Map](scripts/codemap.md) |
+| `./` (root) | Image definition, Compose service contract, environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
+| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, extension install + reload watch) and post-build acceptance/persistence verification | [View Map](scripts/codemap.md) |
 | `seed/` | Image seed inputs: `default-go` orchestration preset (orchestrator/specialist model matrix) merged into the image at build time | no sub-map (single preset file) |
+| `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel for oh-my-opencode-slim presets (list/inspect/edit-as-new/delete/apply + reload) | [View Map](extensions/codemap.md) |
 | `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
 
 ### Root Assets
@@ -57,5 +58,6 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `.dockerignore` | Keeps git metadata, secrets, state, docs, codemaps, and `.opencode/` out of the build context; `seed/` stays in. |
 | `AGENTS.md` | Agent onboarding pointer: read this codemap before working, then the relevant folder map. |
 | `seed/project-preset.json` | `default-go` preset: orchestrator, oracle, explorer, designer, fixer, observer model/variant/skill/MCP matrix. |
+| `extensions/preset-switcher/` | `preset-switcher` rail panel (v1.4.0): manifest + `panel/index.html`/`main.js` (IIFE, no build). Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
 | `.opencode/skills/` | Project skills (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`) loaded by the orchestrator. |
 | `codemap.md` | This master entry point: repo-wide responsibility, design, flow, integration, and directory routing. |

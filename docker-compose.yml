@@ -52,6 +52,9 @@ services:
       - ${HARNESS_DATA_DIR:-./data/home}:/home/harness
       # The code you work on. Point HARNESS_WORKSPACE anywhere on the host.
       - ${HARNESS_WORKSPACE:-./workspace}:/workspace
+      # Live preset-switcher extension sources, overriding the copy baked into
+      # the image so edits take effect on the next container start.
+      - ./extensions/preset-switcher:/opt/harness/extensions/preset-switcher:ro
     working_dir: /workspace
     healthcheck:
       test:

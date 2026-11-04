@@ -230,7 +230,8 @@ sessions.
 - **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai`, `opencode-go`,
   or `default-go` from `seed/project-preset.json`)
   is baked into the image seed. On an existing
-  install, switch presets with `/preset` or by editing `oh-my-opencode-slim.json`.
+  install, switch presets from the **Preset Switcher** rail panel,
+  with `/preset`, or by editing `oh-my-opencode-slim.json`.
 - **Small model (session titles + background tasks)**:
   `HARNESS_SMALL_MODEL` / `HARNESS_SMALL_MODEL_VARIANT` in `.env`
   (defaults: `opencode-go/muse-spark-1.3-contributor`, `low`). Baked into the
@@ -245,6 +246,13 @@ sessions.
   `services.harness.environment` in `docker-compose.yml`, or use OpenChamber's
   **Settings → General → Environment variables** so they persist in
   `environment.json` inside the data dir.
+- **Preset Switcher panel**: the `extensions/preset-switcher` OpenChamber
+  extension (rail panel, v1.4.0) lists every preset, shows per-seat
+  model/effort/skills/MCPs, edits into a new preset via Save-as,
+  deletes user presets, and applies with a managed-OpenCode reload.
+  The container installs it on every start and live-mounts the source
+  over the image copy, so no rebuild is needed for panel edits.
+  Details: `extensions/preset-switcher/README.md`.
 - **Host services**: `host.docker.internal` resolves to the host, so LM Studio,
   Ollama or a local gateway can be used as an OpenCode provider
   (`http://host.docker.internal:1234/v1`, `:11434/v1`, ...).
@@ -290,6 +298,7 @@ credentials. Treat it like a shell account.
 ├── scripts/docker-entrypoint.sh
 ├── scripts/verify-stack.sh     # post-build acceptance + persistence check
 ├── seed/project-preset.json    # default-go preset merged into the image seed
+├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
 ├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)
 ├── data/home/                  # created on first run (gitignored)
 └── workspace/                  # default work directory (gitignored)

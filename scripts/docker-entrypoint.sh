@@ -320,6 +320,153 @@ git_autobind_main() {
   return 0
 }
 
+# --- 4c. background preset-switcher OpenChamber extension ------------------
+# Fail-open helper. OpenChamber extensions installed from a folder are stored
+# in that instance's extensions.json, so the harness registers the bundled
+# preset-switcher on every start instead of asking the user to add it by hand.
+# It also watches for a reload trigger written by the panel after it rewrites
+# oh-my-opencode-slim.json: the preset file is read when OpenCode starts, so an
+# apply needs POST /api/config/reload (the only route that re-reads config and
+# restarts managed OpenCode; core-routes.js).
+preset_switcher_log() { printf '[harness][preset-switcher] %s\n' "$*"; }
+
+preset_switcher_main() {
+  PRESET_SWITCHER_ID="preset-switcher"
+  PRESET_SWITCHER_DIR="/opt/harness/extensions/preset-switcher"
+  PRESET_SWITCHER_TRIGGER="$OPENCHAMBER_DATA_DIR/preset-switcher-reload-requested"
+
+  if [ ! -d "$PRESET_SWITCHER_DIR" ]; then
+    preset_switcher_log "extension folder $PRESET_SWITCHER_DIR is missing; skipping"
+    return 0
+  fi
+  if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
+    preset_switcher_log "OPENCHAMBER_UI_PASSWORD is empty; skipping extension install and reload watcher"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    preset_switcher_log "curl/jq unavailable; skipping extension install and reload watcher"
+    return 0
+  fi
+
+  base="http://127.0.0.1:${OPENCHAMBER_PORT:-3000}"
+
+  tries=0
+  healthy=0
+  while [ "$tries" -lt 60 ]; do
+    if curl -fsS --max-time 2 "$base/health" 2>/dev/null | grep -qi 'ok'; then
+      healthy=1
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 2
+  done
+  if [ "$healthy" != "1" ]; then
+    preset_switcher_log "server not healthy after 120s; skipping extension install and reload watcher"
+    return 0
+  fi
+
+  cookie_jar=$(mktemp "${TMPDIR:-/tmp}/oc-preset-switcher.XXXXXX") || {
+    preset_switcher_log "could not create cookie jar; skipping extension install and reload watcher"
+    return 0
+  }
+  chmod 600 "$cookie_jar" 2>/dev/null || true
+  trap 'rm -f "$cookie_jar"' 0 1 2 15
+
+  ps_login() {
+    ps_login_json=$(jq -n --arg password "$OPENCHAMBER_UI_PASSWORD" '{password:$password}' 2>/dev/null) || return 1
+    printf '%s' "$ps_login_json" | curl -fsS --max-time 10 -c "$cookie_jar" \
+      -H 'Content-Type: application/json' --data-binary @- \
+      "$base/auth/session" >/dev/null 2>&1
+  }
+
+  if ! ps_login; then
+    preset_switcher_log "UI login failed; skipping extension install and reload watcher"
+    return 0
+  fi
+
+  # Folder install is idempotent: only POST when the catalog does not list it.
+  guests_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || guests_json=""
+  if [ -z "$guests_json" ]; then
+    preset_switcher_log "could not list extensions; leaving install to Settings -> Extensions"
+  elif printf '%s' "$guests_json" | jq -e --arg id "$PRESET_SWITCHER_ID" \
+       '.guests[]? | select(.id == $id)' >/dev/null 2>&1; then
+    preset_switcher_log "extension already installed"
+  else
+    ps_install_json=$(jq -n --arg path "$PRESET_SWITCHER_DIR" '{path:$path}' \
+      | curl -sS --max-time 30 -b "$cookie_jar" -H 'Content-Type: application/json' \
+          --data-binary @- "$base/api/guests" 2>/dev/null) || ps_install_json=""
+    if printf '%s' "$ps_install_json" | jq -e --arg id "$PRESET_SWITCHER_ID" \
+         '.guest.id == $id' >/dev/null 2>&1; then
+      preset_switcher_log "installed $PRESET_SWITCHER_DIR"
+    else
+      preset_switcher_log "folder install failed; install it from Settings -> Extensions"
+    fi
+  fi
+
+  # Approve exactly what the manifest requests (filesystem for this panel); a
+  # partial list is refused by the route, so the stored list must equal it.
+  ps_guest_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || ps_guest_json=""
+  ps_row=$(printf '%s' "$ps_guest_json" | jq -c --arg id "$PRESET_SWITCHER_ID" \
+    '.guests[]? | select(.id == $id)' 2>/dev/null) || ps_row=""
+  if [ -z "$ps_row" ] || [ "$ps_row" = "null" ]; then
+    preset_switcher_log "extension not listed; approve it in Settings -> Extensions"
+  elif printf '%s' "$ps_row" | jq -e \
+       '((.capabilities.requested // []) | length) > 0
+        and (((.capabilities.granted // []) | sort) == ((.capabilities.requested // []) | sort))' \
+       >/dev/null 2>&1; then
+    preset_switcher_log "capabilities already granted"
+  else
+    ps_requested=$(printf '%s' "$ps_row" | jq -c '.capabilities.requested // []' 2>/dev/null) || ps_requested="[]"
+    if [ "$ps_requested" = "[]" ]; then
+      preset_switcher_log "manifest requests no capabilities"
+    else
+      ps_grant_json=$(jq -n --argjson granted "$ps_requested" '{granted:$granted}') || ps_grant_json=""
+      if [ -n "$ps_grant_json" ] \
+         && printf '%s' "$ps_grant_json" | curl -fsS --max-time 10 -b "$cookie_jar" \
+              -X PUT -H 'Content-Type: application/json' --data-binary @- \
+              "$base/api/guests/$PRESET_SWITCHER_ID/capabilities" >/dev/null 2>&1; then
+        preset_switcher_log "granted capabilities: $ps_requested"
+      else
+        preset_switcher_log "capability approval failed; approve the extension in Settings -> Extensions"
+      fi
+    fi
+  fi
+
+  ps_reload() {
+    ps_code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -b "$cookie_jar" \
+      -X POST -H 'Content-Type: application/json' -d '{}' \
+      "$base/api/config/reload" 2>/dev/null) || ps_code="000"
+    case "$ps_code" in
+      2*) return 0 ;;
+      401|403)
+        ps_login || return 1
+        ps_code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -b "$cookie_jar" \
+          -X POST -H 'Content-Type: application/json' -d '{}' \
+          "$base/api/config/reload" 2>/dev/null) || ps_code="000"
+        case "$ps_code" in
+          2*) return 0 ;;
+        esac
+        ;;
+    esac
+    preset_switcher_log "configuration reload failed (HTTP ${ps_code:-none}); OpenCode keeps the running preset"
+    return 1
+  }
+
+  preset_switcher_log "watching $PRESET_SWITCHER_TRIGGER for apply requests"
+  while :; do
+    if [ -e "$PRESET_SWITCHER_TRIGGER" ]; then
+      # Debounce: a panel may write the marker before its file write is fully
+      # settled. Delete first so the reload itself cannot retrigger the loop.
+      sleep 2
+      rm -f "$PRESET_SWITCHER_TRIGGER" 2>/dev/null || true
+      if ps_reload; then
+        preset_switcher_log "configuration reloaded from $PRESET_SWITCHER_TRIGGER"
+      fi
+    fi
+    sleep 1
+  done
+}
+
 # --- 5. start -------------------------------------------------------------
 if [ "$#" -gt 0 ]; then
   log "starting command: $*"
@@ -340,5 +487,9 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # Fail-open: bind HTTPS GitHub remotes in the background so `git push` works
 # from any shell once the user connects GitHub in the UI.
 ( git_autobind_main ) &
+
+# Fail-open: register the preset-switcher extension and reload OpenCode when
+# its panel asks to apply a preset.
+( preset_switcher_main ) &
 
 exec openchamber serve --host "$OPENCHAMBER_HOST" --port "$OPENCHAMBER_PORT" --foreground
