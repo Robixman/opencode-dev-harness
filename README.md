@@ -5,7 +5,7 @@ A single Docker container that runs a complete OpenCode coding harness:
 | Component | Version | Role |
 |---|---|---|
 | [OpenCode](https://opencode.ai) | `2.2.5` (`@opencode/cli`) | the coding agent / TUI / server |
-| [OpenChamber](https://github.com/openchamber/openchamber) | `2.5.3` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
+| [OpenChamber](https://github.com/openchamber/openchamber) | `2.6.0` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.6` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
 
@@ -258,7 +258,7 @@ sessions.
   (`http://host.docker.internal:1234/v1`, `:11434/v1`, ...).
 - **Ports**: only `3000` (OpenChamber) is published. OpenChamber starts and
   supervises its own `opencode serve` on `127.0.0.1:4096` inside the container.
-- **SELinux hosts** (Fedora, RHEL): append `:z` to the two volume entries in
+- **SELinux hosts** (Fedora, RHEL): append `:z` to the volume entries in
   `docker-compose.yml`, e.g. `${HARNESS_WORKSPACE:-./workspace}:/workspace:z`.
 
 ## Security

@@ -43,14 +43,26 @@ handled.
 ## Files
 
 - `package.json` — manifest (`apiVersion: 1`, panel
-  `preset-switcher`, `page: true`, filesystem grants for
-  `~/.config/opencode/**` and `~/.config/openchamber/**`). No service,
+  `preset-switcher`, `page: true`, `files` capability plus filesystem
+  grants for `~/.config/opencode/**`, `~/.config/openchamber/**`,
+  `~/.agents/**` and `~/.claude/**`). No service,
   no network origins.
 - `panel/index.html` — shell + theme-aware CSS (host `--oc-*` tokens
   with standalone fallbacks).
 - `panel/main.js` — classic IIFE, dependency-free. Speaks the
   `openchamber.sdk` postMessage wire (`hello`, `ready`, `file-read`,
-  `file-write`, `toast`) directly so no bundling is needed.
+  `file-write`, `file-list`, `toast`) directly so no bundling is needed.
+
+## No build step
+
+There is nothing to compile: the panel ships as the source files above
+(zero dependencies, no TypeScript, no bundler — `openchamber-guest-bundle`
+is only needed for TS sources). The `Dockerfile` copies the folder into
+the image, and `docker-compose.yml` live-mounts the working tree over
+that copy, so editing the sources and recreating the container
+(`docker compose up -d`) is the whole "build". Bump `version` in
+`package.json` (and the `[ps] build` line in `main.js`) on every
+functional change so the Settings card tells builds apart.
 
 ## Open it locally for review
 
