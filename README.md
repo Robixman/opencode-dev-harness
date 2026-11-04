@@ -5,7 +5,7 @@ A single Docker container that runs a complete OpenCode coding harness:
 | Component | Version | Role |
 |---|---|---|
 | [OpenCode](https://opencode.ai) | `2.2.5` (`@opencode/cli`) | the coding agent / TUI / server |
-| [OpenChamber](https://github.com/openchamber/openchamber) | `2.6.0` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
+| [OpenChamber](https://github.com/openchamber/openchamber) | `2.6.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.6` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
 
