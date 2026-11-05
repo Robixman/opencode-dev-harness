@@ -10,6 +10,9 @@ ARG OPENCHAMBER_VERSION=2.6.1
 ARG OMO_SLIM_VERSION=3.0.6
 ARG OMO_SLIM_PRESET=openai
 ARG BUN_VERSION=1.4.4
+# Stack version: keep the default in sync with the VERSION file. Baked into
+# the image as an OCI label and /opt/harness/VERSION.
+ARG HARNESS_VERSION=0.0.1
 # Default small model baked into the seed config (session titles + background
 # tasks). Without it OpenChamber tier-scans the session provider, which is
 # where `gpt-6-luna` came from. Runtime `HARNESS_SMALL_MODEL*` env vars
@@ -18,7 +21,8 @@ ARG HARNESS_SMALL_MODEL=opencode-go/muse-spark-1.3-contributor
 ARG HARNESS_SMALL_MODEL_VARIANT=low
 
 LABEL org.opencontainers.image.title="ai-harness" \
-      org.opencontainers.image.description="OpenCode + OpenChamber + oh-my-opencode-slim in one container"
+      org.opencontainers.image.description="OpenCode + OpenChamber + oh-my-opencode-slim in one container" \
+      org.opencontainers.image.version="${HARNESS_VERSION}"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -121,7 +125,9 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
 ENV HOME=/home/harness
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/harness-entrypoint
-RUN chmod 755 /usr/local/bin/harness-entrypoint
+RUN chmod 755 /usr/local/bin/harness-entrypoint \
+ && echo "${HARNESS_VERSION}" > /opt/harness/VERSION \
+ && chown harness:harness /opt/harness/VERSION
 
 # Preset-switcher OpenChamber extension (rail panel). Copied last so edits to
 # the extension sources only invalidate this layer, never the CLI install or

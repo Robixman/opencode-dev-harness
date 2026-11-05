@@ -50,6 +50,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 
 | File | Role |
 |---|---|
+| `VERSION` | Stack version (single source of truth; baked into the image, checked by `verify-stack.sh`). |
 | `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
 | `docker-compose.yml` | Single `harness` service: build args, mandatory UI password, bind mounts, `host.docker.internal`, `/health` healthcheck, `init`/restart policy. |
 | `.env.example` | Documented schema for port, bind paths, UID/GID, image tag, pins, preset, small model, git identity, optional LAN URL. |

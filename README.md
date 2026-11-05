@@ -1,5 +1,7 @@
 # AI harness stack
 
+Stack version: `0.0.1` (see `VERSION`).
+
 A single Docker container that runs a complete OpenCode coding harness:
 
 | Component | Version | Role |
@@ -287,6 +289,30 @@ credentials. Treat it like a shell account.
 | TUI complains about no TTY | Use `docker compose exec --user harness harness opencode` from a real terminal, or use the terminal panel in OpenChamber. |
 | Git says "dubious ownership" in the workspace | The image sets `safe.directory = *` in `~/.gitconfig`; if you replaced it, add that entry. |
 | `git commit` fails: "Please tell me who you are" | Set `GIT_USER_NAME`/`GIT_USER_EMAIL` in `.env`, or run `git config --global user.name/user.email` in the container. |
+
+## Releases
+
+The stack version lives in `VERSION` and is baked into the image as the
+`org.opencontainers.image.version` OCI label and `/opt/harness/VERSION`.
+The Compose image tag defaults to the same version
+(`ai-harness:${HARNESS_IMAGE_TAG:-<version>}`). `./scripts/verify-stack.sh`
+fails when these pins drift apart.
+
+To cut a release:
+
+```bash
+# 1. Bump VERSION and every 0.0.1 default pinned to it:
+#    VERSION, Dockerfile (ARG HARNESS_VERSION), docker-compose.yml
+#    (build arg + image tag defaults), .env.example
+#    (HARNESS_VERSION + HARNESS_IMAGE_TAG), README.md (line above).
+# 2. Rebuild, restart and run the acceptance check:
+docker compose up -d --build
+./scripts/verify-stack.sh
+# 3. Commit and tag:
+git add VERSION Dockerfile docker-compose.yml .env.example README.md scripts/verify-stack.sh
+git commit -m "chore: release vX.Y.Z"
+git tag -a vX.Y.Z -m "vX.Y.Z"
+```
 
 ## Repository layout
 

@@ -42,17 +42,36 @@ fi
 
 compose config -q
 
+echo "== stack version"
+test -f VERSION || { echo "missing VERSION file" >&2; exit 1; }
+STACK_VERSION="$(cat VERSION)"
+echo "stack version: $STACK_VERSION"
+grep -q "^ARG HARNESS_VERSION=${STACK_VERSION}$" Dockerfile || {
+  echo "Dockerfile HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+grep -q "HARNESS_VERSION:-\?${STACK_VERSION}" docker-compose.yml || {
+  echo "docker-compose.yml HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+grep -q "^HARNESS_VERSION=${STACK_VERSION}$" .env.example || {
+  echo ".env.example HARNESS_VERSION drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+echo "version pins consistent"
+
 echo "== starting stack"
 compose up -d
 wait_healthy
 
 echo "== tool versions inside the container"
 compose exec -T --user harness "$SERVICE" sh -c '
+  printf "harness stack:       %s\n" "$(cat /opt/harness/VERSION 2>/dev/null || echo MISSING-rebuild-the-image)"
   printf "opencode:            %s\n" "$(opencode --version)"
   printf "openchamber:         %s\n" "$(openchamber --version)"
   printf "bun:                 %s\n" "$(bun --version)"
   printf "oh-my-opencode-slim: %s\n" "$(node -p "require(\"/usr/local/lib/node_modules/oh-my-opencode-slim/package.json\").version")"
 '
+
+container_version="$(compose exec -T --user harness "$SERVICE" cat /opt/harness/VERSION 2>/dev/null || echo MISSING)"
+if [ "$container_version" != "$STACK_VERSION" ]; then
+  echo "container stack version ($container_version) != VERSION ($STACK_VERSION); rebuild: docker compose up -d --build" >&2
+  exit 1
+fi
 
 echo "== seeded configuration"
 compose exec -T --user harness "$SERVICE" sh -c '
