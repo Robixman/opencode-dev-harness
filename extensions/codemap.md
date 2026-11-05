@@ -30,7 +30,16 @@ in `preset-switcher/README.md`; this map covers packaging and wiring only.
   fallbacks (`*` first), `opencode.json` `mcp`/`mcp.servers` keys,
   `disabled_mcps`, installed-skills records, and on-disk skill dirs merge
   without ever clearing each other. Skills dropdowns are installed-only
-  (no bundled/catalog guesses); Skills-to-remove is per-seat.
+  (no bundled/catalog guesses); Skills-to-remove is per-seat and expands
+  `*` to the full installed union. MCP add/remove inputs fold into the
+  single `mcps` array on save (`!name` exclusions; never `mcps_add` keys —
+  the slim schema has no such fields).
+- **Multi-select checkbox dropdowns** on all comma fields (Skills,
+  Skills-to-add, Skills-to-remove, MCPs, MCPs-to-add, MCPs-to-remove):
+  picks accumulate with no focus loss, free-text input stays beside each
+  for custom/`!` entries, close on outside-click/Escape. Banners render on
+  a solid surface and are dismissable (×); the delete-arm hint uses the
+  info tone.
 - **Version as identity**: `package.json` `version` is bumped on every
   functional change (Settings card + devtools build line), because folder
   installs keep no other build marker.
@@ -42,7 +51,8 @@ in `preset-switcher/README.md`; this map covers packaging and wiring only.
    success.
 2. **Inspect** — preset dropdown (active badged) → seat cards with variant
    badges and expandable Skills/MCPs; native `<select>` for single-value
-   Model/Effort (plus `(custom…)` free text), datalists for comma fields.
+   Model/Effort (plus `(custom…)` free text), checkbox multi-select
+   dropdowns for comma fields.
 3. **Save-as** — draft validation, name `^[A-Za-z0-9-_]+$`, existing names
    refused; writes the file, selects the new preset, never touches active.
 4. **Delete** — two-click confirm; blocked for built-ins and the active

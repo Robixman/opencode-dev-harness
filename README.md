@@ -247,7 +247,7 @@ sessions.
   **Settings → General → Environment variables** so they persist in
   `environment.json` inside the data dir.
 - **Preset Switcher panel**: the `extensions/preset-switcher` OpenChamber
-  extension (rail panel, v1.4.0) lists every preset, shows per-seat
+  extension (rail panel, v1.6.1) lists every preset, shows per-seat
   model/effort/skills/MCPs, edits into a new preset via Save-as,
   deletes user presets, and applies with a managed-OpenCode reload.
   The container installs it on every start and live-mounts the source

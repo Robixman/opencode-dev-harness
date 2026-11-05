@@ -58,6 +58,6 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `.dockerignore` | Keeps git metadata, secrets, state, docs, codemaps, and `.opencode/` out of the build context; `seed/` stays in. |
 | `AGENTS.md` | Agent onboarding pointer: read this codemap before working, then the relevant folder map. |
 | `seed/project-preset.json` | `default-go` preset: orchestrator, oracle, explorer, designer, fixer, observer model/variant/skill/MCP matrix. |
-| `extensions/preset-switcher/` | `preset-switcher` rail panel (v1.4.0): manifest + `panel/index.html`/`main.js` (IIFE, no build). Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
+| `extensions/preset-switcher/` | `preset-switcher` rail panel (v1.6.1): manifest + `panel/index.html`/`main.js` (IIFE, no build). Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
 | `.opencode/skills/` | Project skills (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`) loaded by the orchestrator. |
 | `codemap.md` | This master entry point: repo-wide responsibility, design, flow, integration, and directory routing. |
