@@ -22,7 +22,7 @@
   var SKILL_DIRS = ['.opencode/skills', '.agents/skills', '~/.config/opencode/skills', '~/.agents/skills', '~/.claude/skills'];
   var SKILLS_INSTALLED_SOURCES = '~/.config/openchamber/skills-installed-sources.json';
   var OPT_CAP = 300;
-  var BUILD = '1.4.0';
+  var BUILD = '1.6.1';
   var CUSTOM_VALUE = '__ps_custom__';
   var BUILTIN_PRESETS = ['openai', 'opencode-go', 'default-go'];
 
@@ -756,6 +756,11 @@
         if (typeof seat._mcps === 'string' && seat._mcps.trim()) {
           parseCsv(seat._mcps).forEach(function (part) { mcps.push(part); });
         }
+        ['_mcps_add', '_mcps_remove'].forEach(function (key) {
+          if (typeof seat[key] === 'string' && seat[key].trim()) {
+            parseCsv(seat[key]).forEach(function (part) { mcps.push(part.charAt(0) === '!' ? part.slice(1).trim() : part); });
+          }
+        });
       });
       if (models.length > 0) state.opts.models = uniqSorted(state.opts.models.concat(models));
       if (variants.length > 0) state.opts.variants = uniqSorted((state.opts.variants || []).concat(variants));
@@ -866,10 +871,126 @@
     return 'ps-remove-hint-' + sanitizeSeatId(seatName);
   }
 
+  function mcpRemoveDatalistId(seatName) {
+    return 'ps-mcp-remove-' + sanitizeSeatId(seatName);
+  }
+
+  function mcpRemoveHintId(seatName) {
+    return 'ps-mcp-remove-hint-' + sanitizeSeatId(seatName);
+  }
+
+  function skillsAddValues(seat) {
+    var out = [];
+    try {
+      if (seat && typeof seat._skills_add === 'string' && seat._skills_add.trim()) {
+        parseCsv(seat._skills_add).forEach(function (part) { if (part) out.push(part); });
+      } else if (seat && Array.isArray(seat.skills_add)) {
+        seat.skills_add.forEach(function (s) { if (typeof s === 'string' && s.trim()) out.push(s.trim()); });
+      }
+    } catch (err) {}
+    return out;
+  }
+
+  function seatSkillsHasStar(seat) {
+    try {
+      if (seat && typeof seat._skills === 'string') {
+        var parts = parseCsv(seat._skills);
+        for (var i = 0; i < parts.length; i += 1) {
+          if (parts[i] === '*') return true;
+        }
+        return false;
+      }
+      if (seat && Array.isArray(seat.skills)) {
+        for (var j = 0; j < seat.skills.length; j += 1) {
+          if (typeof seat.skills[j] === 'string' && seat.skills[j].trim() === '*') return true;
+        }
+      } else if (seat && typeof seat.skills === 'string' && seat.skills.trim()) {
+        var sp = seat.skills.split(',');
+        for (var k = 0; k < sp.length; k += 1) {
+          if (sp[k].trim() === '*') return true;
+        }
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function mcpAddValues(seat) {
+    var out = [];
+    try {
+      if (seat && typeof seat._mcps_add === 'string' && seat._mcps_add.trim()) {
+        parseCsv(seat._mcps_add).forEach(function (part) { if (part) out.push(part); });
+      } else if (seat && Array.isArray(seat.mcps_add)) {
+        seat.mcps_add.forEach(function (s) { if (typeof s === 'string' && s.trim()) out.push(s.trim()); });
+      }
+    } catch (err) {}
+    return out;
+  }
+
+  function mcpBaseValues(seat) {
+    var out = [];
+    try {
+      if (seat && typeof seat._mcps === 'string' && seat._mcps.trim()) {
+        parseCsv(seat._mcps).forEach(function (part) { if (part) out.push(part); });
+      } else if (seat && typeof seat._mcps === 'string' && seat.hasOwnProperty && seat.hasOwnProperty('_mcps')) {
+        return out;
+      } else if (seat && Array.isArray(seat.mcps)) {
+        seat.mcps.forEach(function (s) { if (typeof s === 'string' && s.trim()) out.push(s.trim()); });
+      } else if (seat && typeof seat.mcps === 'string' && seat.mcps.trim()) {
+        seat.mcps.split(',').forEach(function (part) { if (part.trim()) out.push(part.trim()); });
+      }
+    } catch (err) {}
+    return out;
+  }
+
+  function seatMcpHasStar(seat) {
+    try {
+      if (seat && typeof seat._mcps === 'string') {
+        var parts = parseCsv(seat._mcps);
+        for (var i = 0; i < parts.length; i += 1) {
+          if (parts[i] === '*') return true;
+        }
+        return false;
+      }
+      if (seat && Array.isArray(seat.mcps)) {
+        for (var j = 0; j < seat.mcps.length; j += 1) {
+          if (typeof seat.mcps[j] === 'string' && seat.mcps[j].trim() === '*') return true;
+        }
+      } else if (seat && typeof seat.mcps === 'string' && seat.mcps.trim()) {
+        var sp = seat.mcps.split(',');
+        for (var k = 0; k < sp.length; k += 1) {
+          if (sp[k].trim() === '*') return true;
+        }
+      }
+    } catch (err) {}
+    return false;
+  }
+
   // This seat's own currently-assigned skills: its Skills plus Skills-to-add
-  // values (draft text in edit mode, arrays otherwise). Sorted, '*' first
-  // only when the seat itself has it — never forces '*' into the list.
+  // values (draft text in edit mode, arrays otherwise). When the seat's
+  // Skills field holds "*", the remove list expands to the full
+  // installed-skills union (state.opts.skills minus "*" and "!" entries)
+  // plus the seat's skills_add values, deduped and sorted.
   function seatOwnSkillNames(seat) {
+    var hasStar = seatSkillsHasStar(seat);
+    if (hasStar) {
+      var adds = skillsAddValues(seat);
+      var union = [];
+      try {
+        (state.opts.skills || []).forEach(function (v) {
+          if (typeof v !== 'string') return;
+          var t = v.trim();
+          if (!t || t === '*' || t.charAt(0) === '!') return;
+          union.push(t);
+        });
+      } catch (err) {}
+      adds.forEach(function (a) {
+        if (typeof a !== 'string') return;
+        var t = a.trim();
+        if (!t || t === '*') return;
+        union.push(t);
+      });
+      return uniqSorted(union);
+    }
     var vals = [];
     try {
       if (seat && typeof seat._skills === 'string' && seat._skills.trim()) {
@@ -884,15 +1005,69 @@
       }
     } catch (err) {}
     var uniq = uniqSorted(vals);
-    var hasStar = uniq.indexOf('*') !== -1;
+    var restHasStar = uniq.indexOf('*') !== -1;
     var rest = uniq.filter(function (v) { return v !== '*'; });
-    if (hasStar) rest.unshift('*');
+    if (restHasStar) rest.unshift('*');
     return rest;
   }
 
-  function seatRemoveHintText(own) {
+  // MCP mirror of seatOwnSkillNames: seat's own effective MCPs, expanding
+  // "*" to the available-MCP union (state.opts.mcps minus "*" and "!"
+  // entries) plus the seat's MCPs-to-add values.
+  function seatOwnMcpNames(seat) {
+    var hasStar = seatMcpHasStar(seat);
+    if (hasStar) {
+      var adds = mcpAddValues(seat);
+      var union = [];
+      try {
+        (state.opts.mcps || []).forEach(function (v) {
+          if (typeof v !== 'string') return;
+          var t = v.trim();
+          if (!t || t === '*' || t.charAt(0) === '!') return;
+          union.push(t);
+        });
+      } catch (err) {}
+      adds.forEach(function (a) {
+        if (typeof a !== 'string') return;
+        var t = a.trim();
+        if (!t || t === '*') return;
+        if (t.charAt(0) === '!' && t.length > 1) t = t.slice(1).trim();
+        if (!t) return;
+        union.push(t);
+      });
+      return uniqSorted(union);
+    }
+    var vals = [];
+    mcpBaseValues(seat).forEach(function (v) {
+      if (v === '*' || (typeof v === 'string' && v.charAt(0) === '!')) return;
+      vals.push(v);
+    });
+    mcpAddValues(seat).forEach(function (v) {
+      var t = typeof v === 'string' ? v.trim() : '';
+      if (!t || t === '*') return;
+      if (t.charAt(0) === '!' && t.length > 1) t = t.slice(1).trim();
+      if (t) vals.push(t);
+    });
+    var uniq = uniqSorted(vals);
+    return uniq;
+  }
+
+  function seatRemoveHintText(own, expanded) {
+    if (expanded) {
+      if (!own || own.length === 0) return "Resolves '*' to 0 installed skills — type a name.";
+      return "Resolves '*' to " + own.length + " installed skills: " + own.join(', ') + '. Comma-separated.';
+    }
     if (!own || own.length === 0) return 'This seat has no assigned skills to remove.';
     return "Only this seat's skills: " + own.join(', ') + '. Comma-separated.';
+  }
+
+  function mcpRemoveHintText(own, expanded) {
+    if (expanded) {
+      if (!own || own.length === 0) return "Resolves '*' to 0 available MCPs — type a name.";
+      return "Resolves '*' to " + own.length + " available MCPs: " + own.join(', ') + '. Comma-separated.';
+    }
+    if (!own || own.length === 0) return 'This seat has no assigned MCPs to remove.';
+    return "Only this seat's MCPs: " + own.join(', ') + '. Comma-separated.';
   }
 
   function installedSkillHintText(kind) {
@@ -901,15 +1076,380 @@
     return 'Comma-separated. * keeps all, !name drops one. Clear the field to see all suggestions.';
   }
 
+  /* ------------------------------------------------------------------ *
+   * Checkbox multi-select dropdowns for the six comma fields. Each field
+   * keeps its free-text input (custom / ! entries still typed by hand)
+   * beside a toggle button that opens a checkbox list. Checking boxes
+   * accumulates into the draft comma value immediately; opening the list
+   * re-parses the text so hand-typed names show as checked.
+   * ------------------------------------------------------------------ */
+
+  var openMulti = null;
+  var multiDocBound = false;
+
+  function closeAllMultis() {
+    try {
+      var pops = document.querySelectorAll('[data-ps-multi-pop]');
+      for (var i = 0; i < pops.length; i += 1) {
+        pops[i].hidden = true;
+      }
+      var toggles = document.querySelectorAll('[data-ps-multi-toggle]');
+      for (var j = 0; j < toggles.length; j += 1) {
+        toggles[j].setAttribute('aria-expanded', 'false');
+      }
+    } catch (err) {}
+    openMulti = null;
+  }
+
+  function ensureMultiDocListeners() {
+    if (multiDocBound) return;
+    multiDocBound = true;
+    try {
+      document.addEventListener('click', function (e) {
+        if (!openMulti) return;
+        try {
+          if (openMulti.wrap && openMulti.wrap.contains(e.target)) return;
+        } catch (err) {}
+        closeAllMultis();
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e && e.key === 'Escape' && openMulti) {
+          closeAllMultis();
+        }
+      });
+    } catch (err) {}
+  }
+
+  function multiSummary(text) {
+    var parts = parseCsv(text || '');
+    if (parts.length === 0) return 'None';
+    if (parts.length === 1) return parts[0];
+    return parts.length + ' selected';
+  }
+
+  function updateMultiSummary(toggle, text) {
+    if (!toggle) return;
+    var label = multiSummary(text);
+    while (toggle.firstChild) toggle.removeChild(toggle.firstChild);
+    var span = document.createElement('span');
+    span.textContent = label;
+    span.className = 'ps-multi-label';
+    toggle.appendChild(span);
+    var caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.setAttribute('aria-hidden', 'true');
+    toggle.appendChild(caret);
+    toggle.title = label === 'None' ? 'Choose…' : String(text || label);
+  }
+
+  // Option union per comma field: installed-only skills, available MCPs,
+  // or this seat's own effective list for the per-seat remove fields.
+  function getMultiOptions(seatName, fieldKey) {
+    try {
+      if (fieldKey === '_skills' || fieldKey === '_skills_add') {
+        return (state.opts.skills || []).slice();
+      }
+      if (fieldKey === '_mcps' || fieldKey === '_mcps_add') {
+        return (state.opts.mcps || []).slice();
+      }
+      var seat = state.draft ? state.draft[seatName] : null;
+      if (!seat) return [];
+      if (fieldKey === '_skills_remove') return seatOwnSkillNames(seat);
+      if (fieldKey === '_mcps_remove') return seatOwnMcpNames(seat);
+    } catch (err) {}
+    return [];
+  }
+
+  function multiEmptyText(seatName, fieldKey, own, expanded) {
+    if (fieldKey === '_skills' || fieldKey === '_skills_add') {
+      var kind = fieldKey === '_skills_add' ? 'skills_add' : 'skills';
+      return installedSkillHintText(kind);
+    }
+    if (fieldKey === '_skills_remove') {
+      if (installedSkillsEmpty() && seatSkillsHasStar(state.draft ? state.draft[seatName] : null)) {
+        return 'No installed skills found \u2014 type a name.';
+      }
+      return seatRemoveHintText(own || [], !!expanded);
+    }
+    if (fieldKey === '_mcps_remove') {
+      return mcpRemoveHintText(own || [], !!expanded);
+    }
+    return 'No options \u2014 type a name.';
+  }
+
+  function refreshMultiSummaries(seatName) {
+    try {
+      var toggles = document.querySelectorAll('[data-ps-multi-toggle]');
+      for (var i = 0; i < toggles.length; i += 1) {
+        var t = toggles[i];
+        if (t.getAttribute('data-seat') !== seatName) continue;
+        var key = t.getAttribute('data-ps-multi-toggle');
+        var inp = null;
+        try {
+          var fields = document.querySelectorAll('[data-ps-field="' + key + '"]');
+          for (var k = 0; k < fields.length; k += 1) {
+            if (fields[k].getAttribute('data-seat') === seatName) {
+              inp = fields[k];
+              break;
+            }
+          }
+        } catch (err) {}
+        updateMultiSummary(t, inp ? inp.value : '');
+      }
+    } catch (err) {}
+  }
+
+  function rebuildMultiPop(pop) {
+    if (!pop || typeof pop._psRebuild !== 'function') return;
+    try {
+      pop._psRebuild();
+    } catch (err) {}
+  }
+
+  function refreshMultiPop(seatName, fieldKey) {
+    try {
+      var pops = document.querySelectorAll('[data-ps-multi-pop="' + fieldKey + '"]');
+      for (var i = 0; i < pops.length; i += 1) {
+        if (pops[i].getAttribute('data-seat') !== seatName) continue;
+        rebuildMultiPop(pops[i]);
+      }
+    } catch (err) {}
+  }
+
+  function refreshAllMultiPops() {
+    try {
+      var pops = document.querySelectorAll('[data-ps-multi-pop]');
+      for (var i = 0; i < pops.length; i += 1) {
+        rebuildMultiPop(pops[i]);
+      }
+    } catch (err) {}
+  }
+
+  // Build the toggle + checkbox popover for one comma field. The text
+  // input stays as the source of truth; boxes read and write it.
+  function createMultiSelect(seatName, fieldKey, textInput, afterChange) {
+    ensureMultiDocListeners();
+    var wrap = document.createElement('div');
+    wrap.className = 'ps-multi-wrap';
+    var toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'btn btn-ghost btn-sm ps-multi-toggle';
+    toggle.setAttribute('data-ps-multi-toggle', fieldKey);
+    toggle.setAttribute('data-seat', seatName);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-haspopup', 'true');
+    toggle.setAttribute('aria-label', 'Choose values for ' + fieldKey + ' in seat ' + seatName);
+    updateMultiSummary(toggle, textInput ? textInput.value : '');
+    var pop = document.createElement('div');
+    pop.className = 'ps-multi-pop';
+    pop.hidden = true;
+    pop.setAttribute('data-ps-multi-pop', fieldKey);
+    pop.setAttribute('data-seat', seatName);
+    pop.setAttribute('role', 'group');
+    pop.setAttribute('aria-label', fieldKey + ' options for ' + seatName);
+
+    function currentSet() {
+      var set = {};
+      try {
+        parseCsv(textInput ? textInput.value : '').forEach(function (p) {
+          set[p] = true;
+        });
+      } catch (err) {}
+      return set;
+    }
+
+    function rebuild() {
+      while (pop.firstChild) pop.removeChild(pop.firstChild);
+      var seat = state.draft ? state.draft[seatName] : null;
+      var opts = getMultiOptions(seatName, fieldKey);
+      var set = currentSet();
+      var expanded = false;
+      var own = opts;
+      if (fieldKey === '_skills_remove') {
+        expanded = seatSkillsHasStar(seat);
+        own = opts;
+      } else if (fieldKey === '_mcps_remove') {
+        expanded = seatMcpHasStar(seat);
+        own = opts;
+      }
+      // Installed-only skills: surface the empty-union hint inside the
+      // list even though "*" is always present as an option.
+      if ((fieldKey === '_skills' || fieldKey === '_skills_add') && installedSkillsEmpty()) {
+        var emptyTop = document.createElement('div');
+        emptyTop.className = 'ps-multi-empty';
+        emptyTop.textContent = 'No installed skills found \u2014 type a name.';
+        pop.appendChild(emptyTop);
+      }
+      if (!opts || opts.length === 0) {
+        var empty = document.createElement('div');
+        empty.className = 'ps-multi-empty';
+        empty.textContent = multiEmptyText(seatName, fieldKey, own, expanded);
+        pop.appendChild(empty);
+      } else {
+        opts.forEach(function (v) {
+          var lab = document.createElement('label');
+          lab.className = 'ps-multi-opt';
+          var box = document.createElement('input');
+          box.type = 'checkbox';
+          box.value = v;
+          box.checked = !!set[v];
+          box.setAttribute('data-ps-multi-check', fieldKey);
+          box.setAttribute('data-seat', seatName);
+          box.setAttribute('aria-label', v + ' for ' + seatName);
+          box.addEventListener('change', function () {
+            var cur = state.draft ? state.draft[seatName] : null;
+            if (!cur) return;
+            var parts = parseCsv(cur[fieldKey] || '');
+            if (box.checked) {
+              if (parts.indexOf(v) === -1) parts.push(v);
+            } else {
+              parts = parts.filter(function (p) { return p !== v; });
+            }
+            var nextText = parts.join(', ');
+            cur[fieldKey] = nextText;
+            if (textInput) textInput.value = nextText;
+            updateMultiSummary(toggle, nextText);
+            touchDraft();
+            // Live-refresh the dependent per-seat remove UI so "*" expansion
+            // and hints track base/add edits, then repaint sibling summaries.
+            try {
+              if (typeof afterChange === 'function') afterChange(nextText);
+            } catch (err) {}
+            refreshMultiSummaries(seatName);
+          });
+          lab.appendChild(box);
+          var txt = document.createElement('span');
+          txt.textContent = v;
+          txt.title = v;
+          lab.appendChild(txt);
+          pop.appendChild(lab);
+        });
+      }
+      updateMultiSummary(toggle, textInput ? textInput.value : '');
+    }
+
+    pop._psRebuild = rebuild;
+    rebuild();
+
+    toggle.addEventListener('click', function (e) {
+      try {
+        if (e && e.stopPropagation) e.stopPropagation();
+      } catch (err) {}
+      var wasOpen = !pop.hidden;
+      closeAllMultis();
+      if (wasOpen) return;
+      rebuild();
+      pop.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      openMulti = { wrap: wrap, pop: pop, toggle: toggle };
+    });
+
+    if (textInput) {
+      textInput.addEventListener('input', function () {
+        updateMultiSummary(toggle, textInput.value);
+      });
+      textInput.addEventListener('focus', function () {
+        // Keep an open list in sync while typing is not required; checks
+        // re-sync on next open. Just refresh the summary live.
+        updateMultiSummary(toggle, textInput.value);
+      });
+    }
+
+    wrap.appendChild(toggle);
+    wrap.appendChild(pop);
+    return { wrap: wrap, toggle: toggle, pop: pop, rebuild: rebuild };
+  }
+
   function refreshSeatRemoveUI(seatName) {
     try {
       var seat = state.draft ? state.draft[seatName] : null;
       if (!seat) return;
+      var skillExpanded = seatSkillsHasStar(seat);
       var own = seatOwnSkillNames(seat);
       setDatalist(removeDatalistId(seatName), own);
       var hint = document.getElementById(removeHintId(seatName));
-      if (hint) hint.textContent = seatRemoveHintText(own);
+      if (hint) hint.textContent = seatRemoveHintText(own, skillExpanded);
+      var mcpExpanded = seatMcpHasStar(seat);
+      var ownMcp = seatOwnMcpNames(seat);
+      setDatalist(mcpRemoveDatalistId(seatName), ownMcp);
+      var mcpHint = document.getElementById(mcpRemoveHintId(seatName));
+      if (mcpHint) mcpHint.textContent = mcpRemoveHintText(ownMcp, mcpExpanded);
+      refreshMultiPop(seatName, '_skills_remove');
+      refreshMultiPop(seatName, '_mcps_remove');
+      refreshMultiSummaries(seatName);
     } catch (err) {}
+  }
+
+  // Fold the three MCP edit fields back into the single `mcps` array:
+  // base names + "*" preserved, adds appended as plain names (dropping any
+  // matching "!name"), removes appended as "!name" (dropping the matching
+  // plain name so no contradictory pair is written).
+  function foldMcpFields(baseText, addText, removeText) {
+    var base = typeof baseText === 'string' ? parseCsv(baseText) : [];
+    var adds = typeof addText === 'string' ? parseCsv(addText) : [];
+    var rems = typeof removeText === 'string' ? parseCsv(removeText) : [];
+    var hasStar = false;
+    var basePlains = [];
+    var seenBase = {};
+    base.forEach(function (v) {
+      var t = String(v === undefined || v === null ? '' : v).trim();
+      if (!t) return;
+      if (t === '*') {
+        hasStar = true;
+        return;
+      }
+      if (t.charAt(0) === '!' && t.length > 1) {
+        rems.push(t.slice(1).trim());
+        return;
+      }
+      if (!seenBase[t]) {
+        seenBase[t] = true;
+        basePlains.push(t);
+      }
+    });
+    var addPlains = [];
+    var seenAdd = {};
+    adds.forEach(function (v) {
+      var t = String(v === undefined || v === null ? '' : v).trim();
+      if (!t || t === '*') return;
+      if (t.charAt(0) === '!' && t.length > 1) t = t.slice(1).trim();
+      if (!t || seenAdd[t]) return;
+      seenAdd[t] = true;
+      addPlains.push(t);
+    });
+    var remPlains = [];
+    var seenRem = {};
+    rems.forEach(function (v) {
+      var t = String(v === undefined || v === null ? '' : v).trim();
+      if (!t || t === '*') return;
+      if (t.charAt(0) === '!' && t.length > 1) t = t.slice(1).trim();
+      if (!t || seenRem[t]) return;
+      seenRem[t] = true;
+      remPlains.push(t);
+    });
+    var addSet = {};
+    addPlains.forEach(function (n) { addSet[n] = true; });
+    var remSet = {};
+    remPlains.forEach(function (n) { remSet[n] = true; });
+    Object.keys(addSet).forEach(function (n) {
+      if (remSet[n]) delete remSet[n];
+    });
+    var finalPlains = [];
+    var seenFinal = {};
+    basePlains.concat(addPlains).forEach(function (n) {
+      if (remSet[n]) return;
+      if (!seenFinal[n]) {
+        seenFinal[n] = true;
+        finalPlains.push(n);
+      }
+    });
+    finalPlains.sort();
+    var finalRems = Object.keys(remSet).sort();
+    var out = [];
+    if (hasStar) out.push('*');
+    finalPlains.forEach(function (n) { out.push(n); });
+    finalRems.forEach(function (n) { out.push('!' + n); });
+    return out;
   }
 
   function setDatalist(id, values) {
@@ -941,6 +1481,7 @@
           refreshSeatRemoveUI(seatName);
         });
       }
+      refreshAllMultiPops();
     } catch (err) {}
   }
 
@@ -1188,12 +1729,15 @@
       });
       out.model = parsed.ok ? parsed.value : String(seat._modelText || '').trim();
       out.variant = String(seat._variantText || '').trim();
-      ['skills', 'skills_add', 'skills_remove', 'mcps'].forEach(function (field) {
+      ['skills', 'skills_add', 'skills_remove'].forEach(function (field) {
         var inputKey = '_' + field;
         if (typeof seat[inputKey] === 'string') {
           out[field] = parseCsv(seat[inputKey]);
         }
       });
+      if (typeof seat._mcps === 'string' || typeof seat._mcps_add === 'string' || typeof seat._mcps_remove === 'string') {
+        out.mcps = foldMcpFields(seat._mcps, seat._mcps_add, seat._mcps_remove);
+      }
       if (typeof seat.extends === 'string') out.extends = seat.extends;
       preset[name] = out;
     });
@@ -1471,8 +2015,19 @@
     if (state.notice) {
       var banner = el('div', 'banner');
       banner.setAttribute('data-tone', state.notice.tone);
+      banner.setAttribute('role', 'status');
+      var top = el('div', 'banner-top');
       var title = el('strong', null, state.notice.title);
-      banner.appendChild(title);
+      top.appendChild(title);
+      var close = el('button', 'banner-close', '×');
+      close.type = 'button';
+      close.setAttribute('aria-label', 'Dismiss: ' + state.notice.title);
+      close.addEventListener('click', function () {
+        setNotice(null);
+        render();
+      });
+      top.appendChild(close);
+      banner.appendChild(top);
       if (state.notice.body) banner.appendChild(el('div', 'banner-body', state.notice.body));
       stack.appendChild(banner);
     }
@@ -1604,6 +2159,7 @@
     if (state.deleteArmed && !block) {
       var armHint = el('div', 'delete-hint', 'Click Delete again to permanently remove “' + state.selected + '”. Switching presets cancels this.');
       armHint.id = 'ps-delete-hint';
+      armHint.setAttribute('data-tone', 'info');
       grid.appendChild(armHint);
     } else if (block && block.hint && state.selected) {
       var blockHint = el('div', 'delete-hint', block.hint);
@@ -1949,52 +2505,84 @@
     variantLabel.appendChild(el('span', 'field-hint', 'Choose from every preset — or (custom…) for your own level.'));
     grid.appendChild(variantLabel);
 
-    // Multi-value comma fields keep text input + datalist (comma entry
-    // needs free text). Skills and Skills-to-add share the installed-only
-    // union ('*' plus installed sources, skill dirs, and names already
-    // assigned in the file). Skills-to-remove offers only this seat's own
-    // Skills + Skills-to-add values. Hints say to clear the field to see
-    // every suggestion — a pre-filled value otherwise filters the popup
-    // down to itself.
-    function addCommaField(key, title, listId, hintKind, hintFallback) {
+    // Multi-value comma fields: free-text input beside a checkbox
+    // multi-select dropdown. Skills and Skills-to-add share the
+    // installed-only union ('*' plus installed sources, skill dirs, and
+    // names already assigned in the file). Skills-to-remove offers only
+    // this seat's own Skills + Skills-to-add values (with "*" expansion).
+    // MCP fields mirror that with the available-MCP union. Checking boxes
+    // accumulates into the draft comma value immediately; the list stays
+    // open so several picks gather without focus loss.
+    function addCommaField(key, title, hintKind, hintFallback, afterChange) {
       var lab = el('label', 'field');
       lab.appendChild(el('span', 'field-name', title));
+      var row = el('div', 'ps-multi-row');
       var inp = document.createElement('input');
       inp.type = 'text';
       inp.value = seat[key] || '';
-      inp.className = 'mono';
-      inp.setAttribute('list', listId);
+      inp.className = 'mono grow';
       inp.setAttribute('data-ps-field', key);
       inp.setAttribute('data-seat', entry.name);
       inp.setAttribute('aria-label', title + ' for ' + entry.name);
       inp.autocomplete = 'off';
       inp.spellcheck = false;
       bindDraftInput(inp, entry.name, key);
-      lab.appendChild(inp);
+      row.appendChild(inp);
+      var multi = createMultiSelect(entry.name, key, inp, afterChange);
+      row.appendChild(multi.wrap);
+      lab.appendChild(row);
       var hint = el('span', 'field-hint', hintFallback);
       if (hintKind) hint.setAttribute('data-ps-installed-hint', hintKind);
       lab.appendChild(hint);
       grid.appendChild(lab);
       return inp;
     }
-    var skillsInput = addCommaField('_skills', 'Skills', 'ps-skill-options', 'skills', installedSkillHintText('skills'));
-    var skillsAddInput = addCommaField('_skills_add', 'Skills to add', 'ps-skill-options', 'skills_add', installedSkillHintText('skills_add'));
+    function refreshOwnRemove() {
+      try {
+        var cur = state.draft ? state.draft[entry.name] : null;
+        if (!cur) return;
+        var skillExp = seatSkillsHasStar(cur);
+        var next = seatOwnSkillNames(cur);
+        setDatalist(removeDatalistId(entry.name), next);
+        var h = document.getElementById(removeHintId(entry.name));
+        if (h) h.textContent = seatRemoveHintText(next, skillExp);
+        refreshMultiPop(entry.name, '_skills_remove');
+      } catch (err) {}
+    }
+    function refreshOwnMcpRemove() {
+      try {
+        var curM = state.draft ? state.draft[entry.name] : null;
+        if (!curM) return;
+        var mcpExp = seatMcpHasStar(curM);
+        var nextM = seatOwnMcpNames(curM);
+        setDatalist(mcpRemoveDatalistId(entry.name), nextM);
+        var hm = document.getElementById(mcpRemoveHintId(entry.name));
+        if (hm) hm.textContent = mcpRemoveHintText(nextM, mcpExp);
+        refreshMultiPop(entry.name, '_mcps_remove');
+      } catch (err) {}
+    }
+    var skillsInput = addCommaField('_skills', 'Skills', 'skills', installedSkillHintText('skills'), refreshOwnRemove);
+    var skillsAddInput = addCommaField('_skills_add', 'Skills to add', 'skills_add', installedSkillHintText('skills_add'), refreshOwnRemove);
+    var skillExpanded = seatSkillsHasStar(seat);
     var ownRemove = seatOwnSkillNames(seat);
     var removeLab = el('label', 'field');
     removeLab.appendChild(el('span', 'field-name', 'Skills to remove'));
+    var removeRow = el('div', 'ps-multi-row');
     var removeInput = document.createElement('input');
     removeInput.type = 'text';
     removeInput.value = seat._skills_remove || '';
-    removeInput.className = 'mono';
-    removeInput.setAttribute('list', removeDatalistId(entry.name));
+    removeInput.className = 'mono grow';
     removeInput.setAttribute('data-ps-field', '_skills_remove');
     removeInput.setAttribute('data-seat', entry.name);
     removeInput.setAttribute('aria-label', 'Skills to remove for ' + entry.name);
     removeInput.autocomplete = 'off';
     removeInput.spellcheck = false;
     bindDraftInput(removeInput, entry.name, '_skills_remove');
-    removeLab.appendChild(removeInput);
-    var removeHint = el('span', 'field-hint', seatRemoveHintText(ownRemove));
+    removeRow.appendChild(removeInput);
+    var removeMulti = createMultiSelect(entry.name, '_skills_remove', removeInput, null);
+    removeRow.appendChild(removeMulti.wrap);
+    removeLab.appendChild(removeRow);
+    var removeHint = el('span', 'field-hint', seatRemoveHintText(ownRemove, skillExpanded));
     removeHint.id = removeHintId(entry.name);
     removeLab.appendChild(removeHint);
     grid.appendChild(removeLab);
@@ -2007,19 +2595,44 @@
       removeDl.appendChild(o);
     });
     grid.appendChild(removeDl);
-    addCommaField('_mcps', 'MCPs', 'ps-mcp-options', null, 'Comma-separated. * keeps all, !name drops one. Clear the field to see all suggestions.');
-    function refreshOwnRemove() {
-      try {
-        var cur = state.draft ? state.draft[entry.name] : null;
-        if (!cur) return;
-        var next = seatOwnSkillNames(cur);
-        setDatalist(removeDatalistId(entry.name), next);
-        var h = document.getElementById(removeHintId(entry.name));
-        if (h) h.textContent = seatRemoveHintText(next);
-      } catch (err) {}
-    }
+    var mcpsInput = addCommaField('_mcps', 'MCPs', null, 'Comma-separated. * keeps all, !name drops one. Pick from the list or type.', refreshOwnMcpRemove);
+    var mcpsAddInput = addCommaField('_mcps_add', 'MCPs to add', null, 'Optional. Comma-separated. Pick from the list or type.', refreshOwnMcpRemove);
+    var mcpExpanded = seatMcpHasStar(seat);
+    var ownMcpRemove = seatOwnMcpNames(seat);
+    var mcpRemoveLab = el('label', 'field');
+    mcpRemoveLab.appendChild(el('span', 'field-name', 'MCPs to remove'));
+    var mcpRemoveRow = el('div', 'ps-multi-row');
+    var mcpRemoveInput = document.createElement('input');
+    mcpRemoveInput.type = 'text';
+    mcpRemoveInput.value = seat._mcps_remove || '';
+    mcpRemoveInput.className = 'mono grow';
+    mcpRemoveInput.setAttribute('data-ps-field', '_mcps_remove');
+    mcpRemoveInput.setAttribute('data-seat', entry.name);
+    mcpRemoveInput.setAttribute('aria-label', 'MCPs to remove for ' + entry.name);
+    mcpRemoveInput.autocomplete = 'off';
+    mcpRemoveInput.spellcheck = false;
+    bindDraftInput(mcpRemoveInput, entry.name, '_mcps_remove');
+    mcpRemoveRow.appendChild(mcpRemoveInput);
+    var mcpRemoveMulti = createMultiSelect(entry.name, '_mcps_remove', mcpRemoveInput, null);
+    mcpRemoveRow.appendChild(mcpRemoveMulti.wrap);
+    mcpRemoveLab.appendChild(mcpRemoveRow);
+    var mcpRemoveHint = el('span', 'field-hint', mcpRemoveHintText(ownMcpRemove, mcpExpanded));
+    mcpRemoveHint.id = mcpRemoveHintId(entry.name);
+    mcpRemoveLab.appendChild(mcpRemoveHint);
+    grid.appendChild(mcpRemoveLab);
+    var mcpRemoveDl = document.createElement('datalist');
+    mcpRemoveDl.id = mcpRemoveDatalistId(entry.name);
+    mcpRemoveDl.setAttribute('data-ps-mcp-remove-for', entry.name);
+    ownMcpRemove.forEach(function (v) {
+      var mo = document.createElement('option');
+      mo.value = v;
+      mcpRemoveDl.appendChild(mo);
+    });
+    grid.appendChild(mcpRemoveDl);
     skillsInput.addEventListener('input', refreshOwnRemove);
     skillsAddInput.addEventListener('input', refreshOwnRemove);
+    mcpsInput.addEventListener('input', refreshOwnMcpRemove);
+    mcpsAddInput.addEventListener('input', refreshOwnMcpRemove);
 
     if (typeof seat.extends === 'string' && seat.extends) {
       grid.appendChild(el('div', 'seat-meta', 'extends ' + seat.extends + ' (kept as-is)'));
@@ -2046,7 +2659,24 @@
       seat._skills = listToInput(seat.skills);
       seat._skills_add = listToInput(seat.skills_add);
       seat._skills_remove = listToInput(seat.skills_remove);
-      seat._mcps = listToInput(seat.mcps);
+      var mcpBase = [];
+      var mcpRems = [];
+      try {
+        var rawMcps = Array.isArray(seat.mcps)
+          ? seat.mcps.slice()
+          : (typeof seat.mcps === 'string' && seat.mcps.trim() ? parseCsv(seat.mcps) : []);
+        rawMcps.forEach(function (m) {
+          if (typeof m !== 'string') return;
+          var t = m.trim();
+          if (!t) return;
+          if (t === '*') mcpBase.push(t);
+          else if (t.charAt(0) === '!' && t.length > 1 && t.slice(1).trim()) mcpRems.push(t.slice(1).trim());
+          else mcpBase.push(t);
+        });
+      } catch (err) {}
+      seat._mcps = mcpBase.join(', ');
+      seat._mcps_add = '';
+      seat._mcps_remove = mcpRems.join(', ');
       draft[entry.name] = seat;
       order.push(entry.name);
     });
@@ -2145,7 +2775,7 @@
         var n = 1;
         while (state.draft[base + '-' + n]) n += 1;
         var name = base + '-' + n;
-        state.draft[name] = { model: '', _modelText: '', _modelCustom: false, _variantText: 'medium', _variantCustom: false, _skills: '', _skills_add: '', _skills_remove: '', _mcps: '', skills: [], mcps: [] };
+        state.draft[name] = { model: '', _modelText: '', _modelCustom: false, _variantText: 'medium', _variantCustom: false, _skills: '', _skills_add: '', _skills_remove: '', _mcps: '', _mcps_add: '', _mcps_remove: '', skills: [], mcps: [] };
         state.newSeats.push(name);
         state.openSeats[name] = true;
         markDirty();
@@ -2234,6 +2864,7 @@
   }
 
   function render() {
+    openMulti = null;
     clearRoot();
     var wrap = el('div', 'wrap');
     root.appendChild(wrap);
@@ -2283,6 +2914,17 @@
         skillNamesFromInstalledSourcesText: skillNamesFromInstalledSourcesText,
         installedSkillsEmpty: installedSkillsEmpty,
         seatOwnSkillNames: seatOwnSkillNames,
+        seatOwnMcpNames: seatOwnMcpNames,
+        seatSkillsHasStar: seatSkillsHasStar,
+        seatMcpHasStar: seatMcpHasStar,
+        skillsAddValues: skillsAddValues,
+        mcpAddValues: mcpAddValues,
+        mcpBaseValues: mcpBaseValues,
+        foldMcpFields: foldMcpFields,
+        buildPresetFromDraft: buildPresetFromDraft,
+        mcpRemoveDatalistId: mcpRemoveDatalistId,
+        mcpRemoveHintId: mcpRemoveHintId,
+        mcpRemoveHintText: mcpRemoveHintText,
         seatRemoveHintText: seatRemoveHintText,
         installedSkillHintText: installedSkillHintText,
         removeDatalistId: removeDatalistId,
@@ -2301,6 +2943,10 @@
         performDelete: performDelete,
         isSeatOpen: isSeatOpen,
         modelShort: modelShort,
+        parseCsv: parseCsv,
+        multiSummary: multiSummary,
+        getMultiOptions: getMultiOptions,
+        closeAllMultis: closeAllMultis,
       });
     }
   } catch (err) {}
@@ -2311,7 +2957,7 @@
 
   function boot() {
     try {
-      if (typeof console !== 'undefined' && console.info) console.info('[ps] build 1.4.0');
+      if (typeof console !== 'undefined' && console.info) console.info('[ps] build 1.6.1');
     } catch (err) {}
     if (typeof window !== 'undefined') {
       window.addEventListener('message', onHostMessage);
