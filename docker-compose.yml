@@ -43,6 +43,15 @@ services:
       # where `gpt-6-luna` came from.
       HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
       HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+      # PII redaction plugin (fail-closed seed plugin, see seed/pii-plugin/).
+      # Mode: enforce blocks provider calls on detection/mint failure;
+      # audit logs and allows. Vault stays in the bind-mounted home in Phase 1
+      # (same-UID file fallback; separate mount comes with the vault sidecar).
+      HARNESS_PII_MODE: ${HARNESS_PII_MODE:-enforce}
+      HARNESS_PII_VAULT_PATH: ${HARNESS_PII_VAULT_PATH:-}
+      HARNESS_PII_VAULT_KEY_FILE: ${HARNESS_PII_VAULT_KEY_FILE:-}
+      HARNESS_PII_VAULT_KEY_ID: ${HARNESS_PII_VAULT_KEY_ID:-local-v1}
+      HARNESS_PII_HEARTBEAT_STALE: ${HARNESS_PII_HEARTBEAT_STALE:-120}
       TZ: ${TZ:-UTC}
       HARNESS_WORKSPACE_DIR: /workspace
       # Optional: address used in pairing links/QR codes when the auto-detected

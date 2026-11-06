@@ -3,6 +3,7 @@
 .env
 data/
 workspace/
+scratch/
 README.md
 codemap.md
 scripts/codemap.md

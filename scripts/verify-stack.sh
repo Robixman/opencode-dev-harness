@@ -172,6 +172,43 @@ compose exec -T --user harness "$SERVICE" sh -c '
 '
 echo "config seed present"
 
+echo "== PII plugin"
+if ! grep -q "seed/pii-plugin" Dockerfile; then
+  echo "Dockerfile does not copy seed/pii-plugin into the image" >&2
+  exit 1
+fi
+compose exec -T --user harness "$SERVICE" sh -c '
+  set -e
+  for f in index.js package.json detect.js vault.js restore.js; do
+    test -r "/opt/harness/pii-plugin/$f"
+  done
+  jq -e --arg pkg "/opt/harness/pii-plugin/index.js" \
+    "[.plugins[]? | if type == \"string\" then . else .package end] | index(\$pkg)" \
+    "$HOME/.config/opencode/opencode.json" >/dev/null
+  jq -e --arg pkg "/opt/harness/pii-plugin/index.js" \
+    "(.plugins[]? | select((type == \"object\") and (.package == \$pkg))) as \$p
+     | (\$p.options.failClosed == true)
+       and ((\$p.options.mode == \"enforce\") or (\$p.options.mode == \"audit\"))
+       and ((\$p.options.vault.path | type) == \"string\")
+       and ((\$p.options.vault.keyId | type) == \"string\" and (\$p.options.vault.keyId | length) > 0)" \
+    "$HOME/.config/opencode/opencode.json" >/dev/null
+  test -f "${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.ready"
+'
+# The heartbeat is written once the OpenCode server loads the plugin; give it
+# a short grace period after the healthcheck goes green.
+pii_tries=0
+while [ "$pii_tries" -lt 30 ]; do
+  if compose exec -T --user harness "$SERVICE" sh -c \
+    'test -f "${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat"'; then
+    break
+  fi
+  pii_tries=$((pii_tries + 1))
+  sleep 2
+done
+compose exec -T --user harness "$SERVICE" sh -c \
+  'test -f "${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat"'
+echo "PII plugin registered, ready marker and heartbeat present"
+
 echo "== writing persistence marker"
 compose exec -T --user harness "$SERVICE" sh -c "printf 'verify\n' > $MARKER"
 

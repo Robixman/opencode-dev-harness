@@ -42,7 +42,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 |-----------|----------------|------|
 | `./` (root) | Image definition, Compose service contract, environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
 | `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, extension install + reload watch), acceptance gate (isolated by default), and release cutting | [View Map](scripts/codemap.md) |
-| `seed/` | Image seed inputs: `default-go` orchestration preset (orchestrator/specialist model matrix) merged into the image at build time | no sub-map (single preset file) |
+| `seed/` | Image seed inputs: `default-go` orchestration preset (orchestrator/specialist model matrix) merged into the image at build time, plus `pii-plugin/` (fail-closed PII redaction OpenCode plugin: regex detect + file vault + streamed restore) | no sub-map (preset file + plugin dir) |
 | `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel for oh-my-opencode-slim presets (list/inspect/edit-as-new/delete/apply + reload) | [View Map](extensions/codemap.md) |
 | `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
 

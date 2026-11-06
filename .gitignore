@@ -7,9 +7,13 @@ data/
 # Default bind-mounted work directory
 workspace/
 
+# Scratch fixtures and throwaway prototypes (synthetic-only, never committed)
+scratch/
+
 # Codemap generator cache (regenerated locally, holds absolute host paths)
 .slim/
 
 # BEGIN oh-my-opencode-slim clonedeps
 .slim/clonedeps/repos/
 # END oh-my-opencode-slim clonedeps
+.slim/deepwork/

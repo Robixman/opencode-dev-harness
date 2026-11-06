@@ -122,6 +122,16 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
  && rm -rf /opt/harness/install-home /opt/harness/seed/opencode/*.bak /opt/harness/seed/opencode/.*write-lock \
  && chown -R harness:harness /opt/harness
 
+# PII redaction plugin: image content, files root-owned so the runtime user
+# cannot rewrite code that runs inside the OpenCode server. (The parent
+# /opt/harness stays harness-writable from the seed layer, so a hostile
+# runtime user could replace the directory entry itself — inside the
+# documented Phase 1 same-UID residual, fixed by the vault sidecar's separate
+# mount in Phase 3.) The self-test runs at build time and fails the build
+# when the detector/vault/restore contract or the fixture redaction breaks.
+COPY --chown=root:root seed/pii-plugin /opt/harness/pii-plugin
+RUN node /opt/harness/pii-plugin/self-test.js
+
 ENV HOME=/home/harness
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/harness-entrypoint

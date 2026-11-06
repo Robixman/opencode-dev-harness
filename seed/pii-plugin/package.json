@@ -1,0 +1,26 @@
+{
+  "name": "@harness/pii-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dependency-free Phase 1 PII span detection, file-backed token vault, and streamed restore for the OpenCode harness",
+  "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node self-test.js",
+    "self-test": "node self-test.js"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./detect": "./detect.js",
+    "./vault": "./vault.js",
+    "./restore": "./restore.js",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "sideEffects": false,
+  "license": "UNLICENSED"
+}

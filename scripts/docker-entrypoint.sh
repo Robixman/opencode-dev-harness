@@ -80,6 +80,208 @@ if [ -d "$SEED_DIR" ]; then
     || log "warning: some seed files could not be copied"
 fi
 
+# --- 3a. PII redaction plugin (fail-closed) --------------------------------
+# The plugin is image content (root-owned under /opt/harness/pii-plugin). It is
+# registered from this file on every start so a config-volume reset or a UI
+# edit cannot silently disable it. Runtime knobs:
+#   HARNESS_PII_MODE=enforce|audit   (default enforce)
+#   HARNESS_PII_VAULT_PATH           (default ~/.config/harness/pii-vault.json)
+#   HARNESS_PII_VAULT_KEY_ID         (default local-v1)
+#   HARNESS_PII_HEARTBEAT            (default $XDG_STATE_HOME/harness/pii-plugin.heartbeat)
+# The plugin heartbeat is written by the OpenCode server once the plugin is
+# loaded; the monitor below restarts the container when it goes stale.
+PII_PLUGIN_DIR="/opt/harness/pii-plugin"
+# Register the entry FILE, not the directory: an explicit file path loads
+# regardless of the package's `exports` map, and its relative imports keep
+# resolving beside it.
+PII_PLUGIN_ENTRY="$PII_PLUGIN_DIR/index.js"
+PII_CONFIG="$CONFIG_DIR/opencode.json"
+PII_MODE="${HARNESS_PII_MODE:-enforce}"
+PII_VAULT_PATH="${HARNESS_PII_VAULT_PATH:-$APP_HOME/.config/harness/pii-vault.json}"
+PII_VAULT_KEY_ID="${HARNESS_PII_VAULT_KEY_ID:-local-v1}"
+PII_VAULT_KEY_FILE="${HARNESS_PII_VAULT_KEY_FILE:-$APP_HOME/.config/harness/pii-vault.key}"
+PII_HEARTBEAT="${HARNESS_PII_HEARTBEAT:-$XDG_STATE_HOME/harness/pii-plugin.heartbeat}"
+PII_READY="$XDG_STATE_HOME/harness/pii-plugin.ready"
+PII_MONITOR_INTERVAL="${HARNESS_PII_MONITOR_INTERVAL:-30}"
+PII_HEARTBEAT_STALE="${HARNESS_PII_HEARTBEAT_STALE:-120}"
+# A non-numeric interval would kill the monitor subshell (fail-open); fall back
+# to the safe defaults instead.
+case "$PII_MONITOR_INTERVAL" in ''|*[!0-9]*) PII_MONITOR_INTERVAL=30;; esac
+case "$PII_HEARTBEAT_STALE" in ''|*[!0-9]*) PII_HEARTBEAT_STALE=120;; esac
+[ "$PII_MONITOR_INTERVAL" -gt 0 ] || PII_MONITOR_INTERVAL=30
+[ "$PII_HEARTBEAT_STALE" -gt 0 ] || PII_HEARTBEAT_STALE=120
+
+pii_log() { printf '[harness][pii] %s\n' "$*"; }
+
+pii_register_plugin() {
+  PII_CONFIG_CHANGED=0
+  if ! command -v jq >/dev/null 2>&1; then
+    pii_log "jq is unavailable; cannot register the plugin"
+    return 1
+  fi
+  if [ ! -f "$PII_CONFIG" ]; then
+    pii_log "missing $PII_CONFIG; cannot register the plugin"
+    return 1
+  fi
+  # Merge (never replace) the plugin entry. Object form is rewritten in place
+  # so a mid-run options edit is reverted on the next monitor pass; other
+  # plugins and every unrelated key are preserved.
+  if ! jq --arg pkg "$PII_PLUGIN_ENTRY" --arg mode "$PII_MODE" \
+       --arg vault "$PII_VAULT_PATH" --arg key "$PII_VAULT_KEY_ID" \
+       --arg beat "$PII_HEARTBEAT" '
+         .plugins = (if (.plugins | type) == "array" then .plugins else [] end)
+         | .plugins = (
+             .plugins
+             | map(
+                 if (type == "string") and (. == $pkg) then
+                   {
+                     package: $pkg,
+                     options: {
+                       failClosed: true,
+                       mode: $mode,
+                       vault: {path: $vault, keyId: $key},
+                       heartbeatPath: $beat
+                     }
+                   }
+                 elif (type == "object") and (.package == $pkg) then
+                   .options = ((.options // {}) + {
+                     failClosed: true,
+                     mode: $mode,
+                     vault: (((.options // {}).vault // {}) + {path: $vault, keyId: $key}),
+                     heartbeatPath: $beat
+                   })
+                 else . end
+               )
+           )
+         | if ([.plugins[] | if type == "string" then . else .package end] | index($pkg)) then .
+           else .plugins += [{
+             package: $pkg,
+             options: {
+               failClosed: true,
+               mode: $mode,
+               vault: {path: $vault, keyId: $key},
+               heartbeatPath: $beat
+             }
+           }]
+           end
+       ' "$PII_CONFIG" >"$PII_CONFIG.pii.tmp" 2>/dev/null; then
+    pii_log "could not merge the plugin entry into $PII_CONFIG"
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 1
+  fi
+  if cmp -s "$PII_CONFIG.pii.tmp" "$PII_CONFIG" 2>/dev/null; then
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 0
+  fi
+  if ! mv "$PII_CONFIG.pii.tmp" "$PII_CONFIG"; then
+    pii_log "could not replace $PII_CONFIG"
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 1
+  fi
+  chmod 600 "$PII_CONFIG" 2>/dev/null || true
+  PII_CONFIG_CHANGED=1
+  return 0
+}
+
+case "$PII_MODE" in
+  enforce|audit) ;;
+  *)
+    pii_log "invalid HARNESS_PII_MODE='$PII_MODE' (expected enforce or audit)"
+    exit 1
+    ;;
+esac
+
+if [ ! -f "$PII_PLUGIN_DIR/index.js" ] || [ ! -r "$PII_PLUGIN_DIR/index.js" ]; then
+  pii_log "plugin entry $PII_PLUGIN_DIR/index.js is missing or unreadable; refusing to start"
+  exit 1
+fi
+for pii_file in package.json detect.js vault.js restore.js; do
+  if [ ! -f "$PII_PLUGIN_DIR/$pii_file" ] || [ ! -r "$PII_PLUGIN_DIR/$pii_file" ]; then
+    pii_log "plugin file $PII_PLUGIN_DIR/$pii_file is missing or unreadable; refusing to start"
+    exit 1
+  fi
+done
+
+mkdir -p "$(dirname "$PII_VAULT_PATH")" "$(dirname "$PII_HEARTBEAT")" 2>/dev/null || {
+  pii_log "cannot create state/vault directories; refusing to start"
+  exit 1
+}
+chmod 700 "$(dirname "$PII_VAULT_PATH")" 2>/dev/null || true
+[ -f "$PII_VAULT_PATH" ] && chmod 600 "$PII_VAULT_PATH" 2>/dev/null || true
+
+# The vault needs one persistent master key. Use the operator's
+# HARNESS_PII_VAULT_KEY when set; otherwise provision a local 0600 key file on
+# first start (Phase 1 same-UID trade-off, documented in the plugin README).
+# Shipping a default without a key would make every provider call fail closed.
+if [ -z "${HARNESS_PII_VAULT_KEY:-}" ]; then
+  mkdir -p "$(dirname "$PII_VAULT_KEY_FILE")" 2>/dev/null || {
+    pii_log "cannot create the vault key directory; refusing to start"
+    exit 1
+  }
+  if [ ! -f "$PII_VAULT_KEY_FILE" ]; then
+    if ! (umask 077; node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))" >"$PII_VAULT_KEY_FILE"); then
+      pii_log "cannot provision vault key at $PII_VAULT_KEY_FILE; refusing to start"
+      exit 1
+    fi
+    pii_log "provisioned local vault key at $PII_VAULT_KEY_FILE"
+  fi
+  chmod 600 "$PII_VAULT_KEY_FILE" 2>/dev/null || true
+  export HARNESS_PII_VAULT_KEY_FILE="$PII_VAULT_KEY_FILE"
+fi
+
+if ! pii_register_plugin; then
+  pii_log "cannot register the PII plugin; refusing to start"
+  exit 1
+fi
+
+if ! printf 'ready %s mode=%s keyId=%s\n' \
+     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PII_MODE" "$PII_VAULT_KEY_ID" >"$PII_READY"; then
+  pii_log "cannot write $PII_READY; refusing to start"
+  exit 1
+fi
+chmod 600 "$PII_READY" 2>/dev/null || true
+pii_log "plugin registered (mode=$PII_MODE, keyId=$PII_VAULT_KEY_ID)"
+
+# Fail-closed monitor. The heartbeat is refreshed by the plugin after load; a
+# stale file means OpenCode unloaded the plugin (config hot-apply) or the
+# runtime is wedged. Re-assert the full entry each pass, then terminate the
+# server so the container restart policy re-reads config. Log lines never
+# contain prompt text or vault values.
+pii_monitor_log() { printf '[harness][pii-monitor] %s\n' "$*"; }
+
+pii_stop_container() {
+  pii_monitor_log "$*"
+  kill -TERM "${PPID:-1}" 2>/dev/null || kill -TERM 1 2>/dev/null || true
+  exit 1
+}
+
+pii_monitor_main() {
+  pii_missing=0
+  while :; do
+    sleep "$PII_MONITOR_INTERVAL"
+    if ! pii_register_plugin; then
+      pii_stop_container "could not re-assert the plugin config; restarting"
+    fi
+    if [ "$PII_CONFIG_CHANGED" = "1" ]; then
+      pii_monitor_log "re-asserted the plugin entry in $PII_CONFIG"
+    fi
+    if [ -f "$PII_HEARTBEAT" ]; then
+      pii_missing=0
+      pii_now="$(date +%s)"
+      pii_mtime="$(stat -c %Y "$PII_HEARTBEAT" 2>/dev/null || echo 0)"
+      pii_age=$((pii_now - pii_mtime))
+      if [ "$pii_age" -gt "$PII_HEARTBEAT_STALE" ]; then
+        pii_stop_container "heartbeat stale (${pii_age}s > ${PII_HEARTBEAT_STALE}s); restarting"
+      fi
+    else
+      pii_missing=$((pii_missing + 1))
+      if [ "$pii_missing" -ge 4 ]; then
+        pii_stop_container "heartbeat missing for $((pii_missing * PII_MONITOR_INTERVAL))s; restarting"
+      fi
+    fi
+  done
+}
+
 # --- 3b. small model default (session titles + background tasks) -----------
 # HARNESS_SMALL_MODEL/HARNESS_SMALL_MODEL_VARIANT (compose/.env) pin the model
 # OpenChamber + OpenCode use for session titles. Without them OpenChamber falls
@@ -491,5 +693,10 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # Fail-open: register the preset-switcher extension and reload OpenCode when
 # its panel asks to apply a preset.
 ( preset_switcher_main ) &
+
+# Fail-closed: re-assert the PII plugin entry and restart the container when
+# the plugin heartbeat goes stale (config hot-applies without a restart, so a
+# mid-run removal would otherwise leave provider calls unredacted).
+( pii_monitor_main ) &
 
 exec openchamber serve --host "$OPENCHAMBER_HOST" --port "$OPENCHAMBER_PORT" --foreground
