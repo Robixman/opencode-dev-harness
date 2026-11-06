@@ -91,10 +91,12 @@ fi
 # The plugin heartbeat is written by the OpenCode server once the plugin is
 # loaded; the monitor below restarts the container when it goes stale.
 PII_PLUGIN_DIR="/opt/harness/pii-plugin"
-# Register the entry FILE, not the directory: an explicit file path loads
-# regardless of the package's `exports` map, and its relative imports keep
-# resolving beside it.
-PII_PLUGIN_ENTRY="$PII_PLUGIN_DIR/index.js"
+# Register the plugin DIRECTORY, not the entry file: the config plugin source
+# drops absolute file paths ("configured plugin path must be a directory",
+# packages/core/src/config/plugin/source.ts) and only directory targets reach
+# the loader, which resolves the server entry through package.json `exports`
+# (". " -> ./index.js, inside the dir).
+PII_PLUGIN_ENTRY="$PII_PLUGIN_DIR"
 PII_CONFIG="$CONFIG_DIR/opencode.json"
 PII_MODE="${HARNESS_PII_MODE:-enforce}"
 PII_VAULT_PATH="${HARNESS_PII_VAULT_PATH:-$APP_HOME/.config/harness/pii-vault.json}"
@@ -125,13 +127,21 @@ pii_register_plugin() {
   fi
   # Merge (never replace) the plugin entry. Object form is rewritten in place
   # so a mid-run options edit is reverted on the next monitor pass; other
-  # plugins and every unrelated key are preserved.
-  if ! jq --arg pkg "$PII_PLUGIN_ENTRY" --arg mode "$PII_MODE" \
+  # plugins and every unrelated key are preserved. A stale file-path entry
+  # from before the directory fix is dropped: the config source silently
+  # ignores file targets, and keeping both would register the same plugin id
+  # twice (the supervisor kills a generation on duplicate ids).
+  if ! jq --arg pkg "$PII_PLUGIN_ENTRY" --arg old "$PII_PLUGIN_DIR/index.js" \
+       --arg mode "$PII_MODE" \
        --arg vault "$PII_VAULT_PATH" --arg key "$PII_VAULT_KEY_ID" \
        --arg beat "$PII_HEARTBEAT" '
          .plugins = (if (.plugins | type) == "array" then .plugins else [] end)
          | .plugins = (
              .plugins
+             | map(select(
+                 ((type == "string") and (. != $old))
+                 or ((type == "object") and (.package != $old))
+               ))
              | map(
                  if (type == "string") and (. == $pkg) then
                    {
@@ -213,6 +223,10 @@ chmod 700 "$(dirname "$PII_VAULT_PATH")" 2>/dev/null || true
 # HARNESS_PII_VAULT_KEY when set; otherwise provision a local 0600 key file on
 # first start (Phase 1 same-UID trade-off, documented in the plugin README).
 # Shipping a default without a key would make every provider call fail closed.
+if [ -f "$PII_VAULT_KEY_FILE" ] && [ "$(stat -c %a "$PII_VAULT_KEY_FILE" 2>/dev/null || echo 000)" != "600" ]; then
+  pii_log "vault key file $PII_VAULT_KEY_FILE is not 0600; refusing to start"
+  exit 1
+fi
 if [ -z "${HARNESS_PII_VAULT_KEY:-}" ]; then
   mkdir -p "$(dirname "$PII_VAULT_KEY_FILE")" 2>/dev/null || {
     pii_log "cannot create the vault key directory; refusing to start"
@@ -242,11 +256,15 @@ fi
 chmod 600 "$PII_READY" 2>/dev/null || true
 pii_log "plugin registered (mode=$PII_MODE, keyId=$PII_VAULT_KEY_ID)"
 
-# Fail-closed monitor. The heartbeat is refreshed by the plugin after load; a
-# stale file means OpenCode unloaded the plugin (config hot-apply) or the
-# runtime is wedged. Re-assert the full entry each pass, then terminate the
-# server so the container restart policy re-reads config. Log lines never
-# contain prompt text or vault values.
+# Fail-closed monitor. OpenCode boots each directory's instance (and its
+# plugins) lazily on first request, so a missing heartbeat at boot is expected
+# until anything warms a directory — it must not restart the container. The
+# monitor therefore latches: only heartbeats written after this container
+# started count as "seen" (a stale file from a previous generation in the
+# bind-mounted state would otherwise restart a fresh boot immediately); only
+# after the first seen beat does a stale/missing heartbeat terminate the
+# server so the restart policy re-reads config. The full entry is re-asserted
+# every pass regardless. Log lines never contain prompt text or vault values.
 pii_monitor_log() { printf '[harness][pii-monitor] %s\n' "$*"; }
 
 pii_stop_container() {
@@ -255,8 +273,11 @@ pii_stop_container() {
   exit 1
 }
 
+PII_START="$(date +%s)"
+
 pii_monitor_main() {
   pii_missing=0
+  pii_seen=0
   while :; do
     sleep "$PII_MONITOR_INTERVAL"
     if ! pii_register_plugin; then
@@ -265,18 +286,23 @@ pii_monitor_main() {
     if [ "$PII_CONFIG_CHANGED" = "1" ]; then
       pii_monitor_log "re-asserted the plugin entry in $PII_CONFIG"
     fi
-    if [ -f "$PII_HEARTBEAT" ]; then
+    pii_mtime="$(stat -c %Y "$PII_HEARTBEAT" 2>/dev/null || echo 0)"
+    if [ "$pii_mtime" -ge "$PII_START" ]; then
+      pii_seen=1
       pii_missing=0
-      pii_now="$(date +%s)"
-      pii_mtime="$(stat -c %Y "$PII_HEARTBEAT" 2>/dev/null || echo 0)"
-      pii_age=$((pii_now - pii_mtime))
+      pii_age=$(($(date +%s) - pii_mtime))
       if [ "$pii_age" -gt "$PII_HEARTBEAT_STALE" ]; then
         pii_stop_container "heartbeat stale (${pii_age}s > ${PII_HEARTBEAT_STALE}s); restarting"
       fi
-    else
+    elif [ "$pii_seen" = "1" ]; then
       pii_missing=$((pii_missing + 1))
       if [ "$pii_missing" -ge 4 ]; then
-        pii_stop_container "heartbeat missing for $((pii_missing * PII_MONITOR_INTERVAL))s; restarting"
+        pii_stop_container "heartbeat missing for $((pii_missing * PII_MONITOR_INTERVAL))s after first beat; restarting"
+      fi
+    else
+      pii_missing=$((pii_missing + 1))
+      if [ "$((pii_missing % 10))" = "1" ]; then
+        pii_monitor_log "no plugin heartbeat yet (no directory warmed); waiting"
       fi
     fi
   done

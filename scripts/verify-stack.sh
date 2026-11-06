@@ -182,17 +182,57 @@ compose exec -T --user harness "$SERVICE" sh -c '
   for f in index.js package.json detect.js vault.js restore.js; do
     test -r "/opt/harness/pii-plugin/$f"
   done
-  jq -e --arg pkg "/opt/harness/pii-plugin/index.js" \
-    "[.plugins[]? | if type == \"string\" then . else .package end] | index(\$pkg)" \
+  jq -e --arg pkg "/opt/harness/pii-plugin" \
+    "[.plugins[]? | if type == \"string\" then . else .package end] | index($pkg)" \
     "$HOME/.config/opencode/opencode.json" >/dev/null
-  jq -e --arg pkg "/opt/harness/pii-plugin/index.js" \
-    "(.plugins[]? | select((type == \"object\") and (.package == \$pkg))) as \$p
-     | (\$p.options.failClosed == true)
-       and ((\$p.options.mode == \"enforce\") or (\$p.options.mode == \"audit\"))
-       and ((\$p.options.vault.path | type) == \"string\")
-       and ((\$p.options.vault.keyId | type) == \"string\" and (\$p.options.vault.keyId | length) > 0)" \
+  jq -e --arg pkg "/opt/harness/pii-plugin" \
+    "(.plugins[]? | select((type == \"object\") and (.package == $pkg))) as $p
+     | ($p.options.failClosed == true)
+       and (($p.options.mode == \"enforce\") or ($p.options.mode == \"audit\"))
+       and (($p.options.vault.path | type) == \"string\")
+       and (($p.options.vault.keyId | type) == \"string\" and ($p.options.vault.keyId | length) > 0)" \
     "$HOME/.config/opencode/opencode.json" >/dev/null
   test -f "${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.ready"
+'
+# OpenCode boots each directory's instance (and its plugins) lazily on the
+# first request, so warm /workspace through the loopback UI and poll the
+# plugin inventory until harness.pii reports active. A "failed" state prints
+# the loader error and fails fast; absence past the deadline means the config
+# source dropped the entry.
+pii_pw="$(sed -n 's/^OPENCHAMBER_UI_PASSWORD=//p' .env | tail -n 1)"
+if [ -z "$pii_pw" ]; then
+  echo "OPENCHAMBER_UI_PASSWORD is empty in .env; cannot warm the plugin" >&2
+  exit 1
+fi
+compose exec -T -e OPENCHAMBER_UI_PASSWORD="$pii_pw" --user harness "$SERVICE" sh -c '
+  jar="$(mktemp "${TMPDIR:-/tmp}/oc-pii-warm.XXXXXX")"
+  chmod 600 "$jar"
+  trap "rm -f $jar" 0 1 2 15
+  login_json="$(jq -n --arg password "$OPENCHAMBER_UI_PASSWORD" "{password:$password}")"
+  printf "%s" "$login_json" \
+    | curl -fsS --max-time 10 -c "$jar" -H "Content-Type: application/json" \
+      --data-binary @- http://127.0.0.1:3000/auth/session >/dev/null
+  curl -fsS --max-time 15 -b "$jar" --get --data-urlencode "location[directory]=/workspace" \
+    http://127.0.0.1:3000/api/location >/dev/null
+  i=0
+  while [ "$i" -lt 12 ]; do
+    entry="$(curl -fsS --max-time 10 -b "$jar" --get --data-urlencode "location[directory]=/workspace" \
+      http://127.0.0.1:3000/api/plugin 2>/dev/null \
+      | jq -c --arg want harness.pii ".data[] | select(.id == $want)" 2>/dev/null || true)"
+    status="$(printf "%s" "$entry" | jq -r "select(type == \"object\") | .state.status" 2>/dev/null || true)"
+    if [ "$status" = "active" ]; then
+      echo "plugin harness.pii active"
+      exit 0
+    fi
+    if [ "$status" = "failed" ]; then
+      echo "plugin harness.pii failed to load: $entry" >&2
+      exit 1
+    fi
+    i=$((i + 1))
+    sleep 5
+  done
+  echo "plugin harness.pii did not activate: ${entry:-absent from inventory}" >&2
+  exit 1
 '
 # The heartbeat is written once the OpenCode server loads the plugin; give it
 # a short grace period after the healthcheck goes green.
