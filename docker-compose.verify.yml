@@ -1,0 +1,36 @@
+# Isolated acceptance-test overlay for verify-stack.sh.
+#
+# Same image as the primary stack, but a separate Compose project with
+# scratch state and NO published ports, so verifying never touches the
+# running harness and can never collide on HARNESS_PORT.
+#
+# Used as:
+#   docker compose -p harness-verify \
+#     -f docker-compose.yml -f docker-compose.verify.yml ...
+#
+# Scratch locations (defaults: a fresh mktemp dir per run, see verify-stack.sh):
+#   HARNESS_VERIFY_DATA_DIR  (default <mktemp>/home)
+#   HARNESS_VERIFY_WORKSPACE (default <mktemp>/workspace)
+# The bare fallbacks below only apply when exactly one of the two is set.
+# Point them elsewhere to keep the scratch state; otherwise verify-stack.sh
+# deletes the mktemp dir after a passing run.
+
+services:
+  harness:
+    container_name: ai-harness-verify
+    # No host ports: the healthcheck runs inside the container and the script
+    # only talks via `compose exec`, so nothing needs a published port.
+    # NOTE: `!override` (replace), not `!reset`: on Compose v5 `!reset` drops
+    # the replacement list too, leaving the container with no mounts at all.
+    ports: !override []
+    # `!override` for the same reason: replace the base mounts outright.
+    volumes: !override
+      # Scratch persisted home: also proves first-run seeding from empty state.
+      # Never point this at the live ./data/home: two servers sharing one
+      # OpenCode/OpenChamber home corrupt auth and sqlite state.
+      - ${HARNESS_VERIFY_DATA_DIR:-./data/verify/home}:/home/harness
+      # Scratch workspace: the git-transport section skips when empty, and the
+      # entrypoint auto-bind never touches real repos.
+      - ${HARNESS_VERIFY_WORKSPACE:-./data/verify/workspace}:/workspace
+      # Same live extension sources as the primary stack.
+      - ./extensions/preset-switcher:/opt/harness/extensions/preset-switcher:ro

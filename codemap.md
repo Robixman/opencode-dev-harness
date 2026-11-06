@@ -23,7 +23,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 2. **Start — root phase** (`docker-entrypoint.sh`): default `PUID`/`PGID`, renumber the `harness` group/user, repair `/home/harness` ownership using the `$APP_HOME/.harness-owner` marker, adopt a root-owned workspace (mount point only), then `setpriv` re-exec.
 3. **Start — user phase**: export `HOME`/XDG dirs and `OPENCHAMBER_DATA_DIR`; create config/state/cache/SSH dirs; seed missing config (`cp -a -n`); pin the small model in `opencode.json` and OpenChamber settings; write a default `.gitconfig` (`safe.directory = *`), optionally set git identity from `GIT_USER_NAME`/`GIT_USER_EMAIL`, generate an ed25519 key; launch a background GitHub auto-bind job; finally `exec openchamber serve --host $OPENCHAMBER_HOST --port $OPENCHAMBER_PORT --foreground`.
 4. **Runtime**: OpenChamber supervises `opencode serve` on `127.0.0.1:4096`; only port `3000` is published. The auto-bind job logs in to the local UI, binds every top-level workspace repository to the connected GitHub account (credential helper written per repo), and logs under `[harness][git-autobind]`.
-5. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → `up -d` → wait for `healthy` (90 × 2s) → assert tool versions and seed files → write `/home/harness/.harness-verify` → `down` + `up` → assert marker/config survived → when a GitHub account is connected, assert each top-level workspace repo reports `bound`.
+5. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → isolated stack `up -d` (separate project, scratch state, no published ports) → wait for `healthy` (90 × 2s) → assert tool versions and seed files → write `/home/harness/.harness-verify` → `down` + `up` → assert marker/config survived → tear the scratch stack down. `--live` runs the same gate against the primary stack (restarts it).
 6. **Rebuild path**: edit pins/preset/small model in `.env` → `docker compose up -d --build`; bind-mounted state is preserved because the entrypoint only fills gaps.
 
 ## Integration
@@ -41,7 +41,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 | Directory | Responsibility | Link |
 |-----------|----------------|------|
 | `./` (root) | Image definition, Compose service contract, environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
-| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, extension install + reload watch) and post-build acceptance/persistence verification | [View Map](scripts/codemap.md) |
+| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, extension install + reload watch), acceptance gate (isolated by default), and release cutting | [View Map](scripts/codemap.md) |
 | `seed/` | Image seed inputs: `default-go` orchestration preset (orchestrator/specialist model matrix) merged into the image at build time | no sub-map (single preset file) |
 | `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel for oh-my-opencode-slim presets (list/inspect/edit-as-new/delete/apply + reload) | [View Map](extensions/codemap.md) |
 | `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
@@ -53,6 +53,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `VERSION` | Stack version (single source of truth; baked into the image, checked by `verify-stack.sh`). |
 | `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
 | `docker-compose.yml` | Single `harness` service: build args, mandatory UI password, bind mounts, `host.docker.internal`, `/health` healthcheck, `init`/restart policy. |
+| `docker-compose.verify.yml` | Isolated-test overlay for `verify-stack.sh`: separate container name, no published ports (`!override`), scratch mounts. |
 | `.env.example` | Documented schema for port, bind paths, UID/GID, image tag, pins, preset, small model, git identity, optional LAN URL. |
 | `README.md` | Operator guide: quick start, first-run provider auth, persistence table, GitHub HTTPS auto-bind, operations, security, troubleshooting. |
 | `.gitignore` | Excludes secrets and state from version control: `.env`, `data/`, `workspace/`, `.slim/`. |

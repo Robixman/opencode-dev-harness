@@ -102,10 +102,24 @@ After the first build, run the acceptance check:
 ./scripts/verify-stack.sh
 ```
 
-It starts the stack if needed, prints the versions running inside the container,
-checks the seeded config, writes a marker into the persisted home, then runs
-`docker compose down` + `up` and asserts the marker and config survived. It
-restarts the container, so run it when no session is in progress.
+It spins up an **isolated** copy of the stack (separate project
+`harness-verify`, container `ai-harness-verify`, fresh scratch state per run
+under `$TMPDIR`, no published ports — so no port conflicts and no shared
+sqlite/auth state), proves the pinned tools run, the config seeds from
+scratch, and persisted state survives recreation, then tears it down and
+deletes the scratch dir. Your running harness is never touched: safe to run
+anytime, even mid-session. If you changed tool pins, rebuild the image first
+(`docker compose build`); the check fails on a stale image. To point the
+scratch state elsewhere: `HARNESS_VERIFY_DATA_DIR`,
+`HARNESS_VERIFY_WORKSPACE` (kept after the run when customized).
+
+To verify the **live** stack instead — proving *your* state survives
+recreation — pass `--live`. This restarts the primary container, so run it
+when no session is in progress:
+
+```bash
+./scripts/verify-stack.sh --live
+```
 
 ## Persistence
 
@@ -301,18 +315,16 @@ fails when these pins drift apart.
 To cut a release:
 
 ```bash
-# 1. Bump VERSION and every 0.0.1 default pinned to it:
-#    VERSION, Dockerfile (ARG HARNESS_VERSION), docker-compose.yml
-#    (build arg + image tag defaults), .env.example
-#    (HARNESS_VERSION + HARNESS_IMAGE_TAG), README.md (line above).
-# 2. Rebuild, restart and run the acceptance check:
-docker compose up -d --build
-./scripts/verify-stack.sh
-# 3. Commit and tag:
-git add VERSION Dockerfile docker-compose.yml .env.example README.md scripts/verify-stack.sh
-git commit -m "chore: release vX.Y.Z"
-git tag -a vX.Y.Z -m "vX.Y.Z"
+./scripts/release.sh 0.0.2
 ```
+
+It bumps `VERSION` and every default pinned to it (`Dockerfile`,
+`docker-compose.yml`, `.env.example`, `README.md`), rebuilds the image
+(without restarting the running stack), runs the isolated
+`./scripts/verify-stack.sh`, then commits and tags `v0.0.2` (after asking,
+unless `--yes`). Flags: `--skip-verify` (pins + commit + tag only),
+`--push` (push the commit and tag to origin). Safe to run anytime, even
+mid-session.
 
 ## Repository layout
 
@@ -320,9 +332,11 @@ git tag -a vX.Y.Z -m "vX.Y.Z"
 .
 ├── Dockerfile                  # node 24 + opencode + openchamber + oh-my-opencode-slim
 ├── docker-compose.yml          # single service, bind mounts, password requirement
+├── docker-compose.verify.yml   # isolated acceptance-test overlay (no ports, scratch state)
 ├── .env.example                # ports, paths, UID/GID, pinned versions
 ├── scripts/docker-entrypoint.sh
-├── scripts/verify-stack.sh     # post-build acceptance + persistence check
+├── scripts/verify-stack.sh     # acceptance gate (isolated by default, --live for primary)
+├── scripts/release.sh          # cut a release: bump pins, build, verify, commit, tag
 ├── seed/project-preset.json    # default-go preset merged into the image seed
 ├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
 ├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)

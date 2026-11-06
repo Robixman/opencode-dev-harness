@@ -1,4 +1,4 @@
-name: ai-harness
+name: ${HARNESS_PROJECT_NAME:-ai-harness}
 
 services:
   harness:

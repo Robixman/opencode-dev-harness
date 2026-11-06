@@ -5,15 +5,113 @@
 # config was seeded, and that state in the persisted home survives container
 # recreation (docker compose down + up, bind mounts untouched).
 #
-# NOTE: this restarts the container. Run it when no session is in progress.
+# Runs against an ISOLATED stack by default (scratch state under
+# ./data/verify, no published ports), so the running harness is never
+# touched. Pass --live to verify the primary stack instead.
+#
+# NOTE: --live restarts the primary container. Run it when no session is in
+# progress. The isolated mode is safe to run anytime.
 
 set -eu
 cd "$(dirname "$0")/.."
 
 SERVICE="harness"
 MARKER="/home/harness/.harness-verify"
+VERIFY_PROJECT="harness-verify"
+# Scratch state defaults to a fresh mktemp dir under $TMPDIR (/tmp), so a run
+# never depends on ./data ownership and concurrent runs cannot collide.
+# HARNESS_VERIFY_DATA_DIR / HARNESS_VERIFY_WORKSPACE override it (kept after
+# the run when customized; the bare ./data/verify fallbacks below only apply
+# when exactly one of them is set).
+if [ -z "${HARNESS_VERIFY_DATA_DIR:-}" ] && [ -z "${HARNESS_VERIFY_WORKSPACE:-}" ]; then
+  VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/harness-verify.XXXXXX")"
+  export HARNESS_VERIFY_DATA_DIR="$VERIFY_ROOT/home"
+  export HARNESS_VERIFY_WORKSPACE="$VERIFY_ROOT/workspace"
+  VERIFY_AUTO=1
+else
+  VERIFY_ROOT=""
+  VERIFY_AUTO=0
+fi
+VERIFY_HOME="${HARNESS_VERIFY_DATA_DIR:-./data/verify/home}"
+VERIFY_WORKSPACE="${HARNESS_VERIFY_WORKSPACE:-./data/verify/workspace}"
+# The primary stack's project name (ai-harness unless the operator overrode
+# it). Captured before the isolated branch exports its own value below.
+LIVE_NAME="${HARNESS_PROJECT_NAME:-ai-harness}"
 
-compose() { docker compose "$@"; }
+usage() {
+  echo "Usage: ./scripts/verify-stack.sh [--live] [--yes]"
+  echo "  (no flags)  verify an isolated stack (default; primary harness untouched)"
+  echo "  --live      verify the primary stack (restarts it: sessions are interrupted)"
+  echo "  --yes       skip the --live confirmation prompt (for CI)"
+}
+
+MODE="isolated"
+YES=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0;;
+    --live) MODE="live";;
+    --yes) YES=1;;
+    *) echo "unknown argument: $arg" >&2; usage >&2; exit 1;;
+  esac
+done
+
+if [ "$MODE" = "live" ]; then
+  compose() { docker compose "$@"; }
+  echo "WARNING: --live verifies the PRIMARY stack; running sessions will be restarted." >&2
+  if [ "$YES" -eq 0 ]; then
+    printf 'Verify the live stack? [y/N] '
+    read -r answer || answer=""
+    case "$answer" in [yY]|[yY][eE][sS]) ;; *) echo "aborted"; exit 1;; esac
+  fi
+else
+  # Separate project (name + container) and scratch mounts via the overlay,
+  # so this can run beside the primary harness. HARNESS_PROJECT_NAME and -p
+  # carry the same value: belt and suspenders against the top-level `name:`
+  # in docker-compose.yml.
+  export HARNESS_PROJECT_NAME="$VERIFY_PROJECT"
+  compose() {
+    docker compose -p "$VERIFY_PROJECT" \
+      -f docker-compose.yml -f docker-compose.verify.yml "$@"
+  }
+fi
+
+down_isolated() {
+  compose down >/dev/null 2>&1 || true
+}
+
+if [ ! -f .env ]; then
+  echo "missing .env; run: cp .env.example .env and set OPENCHAMBER_UI_PASSWORD" >&2
+  exit 1
+fi
+
+compose config -q
+
+if [ "$MODE" = "isolated" ]; then
+  # Safety invariant: never operate on the live project from this mode.
+  resolved="$(compose config 2>/dev/null | sed -n 's/^name: //p' | head -n 1)"
+  if [ -z "$resolved" ] || [ "$resolved" = "$LIVE_NAME" ]; then
+    echo "isolated stack resolved to the live project (name: ${resolved:-unknown}); aborting" >&2
+    exit 1
+  fi
+  # Merge-tag semantics differ across Compose versions (v5 `!reset` silently
+  # drops the replacement list). Fail loudly if the scratch mount is missing
+  # instead of verifying an ephemeral container weeks later.
+  compose config 2>/dev/null | grep -qF "$VERIFY_HOME" || {
+    echo "isolated stack config does not mount the scratch home ($VERIFY_HOME); volume overlay did not merge — aborting" >&2
+    exit 1
+  }
+  echo "== isolated verify stack (project: $resolved, scratch: $VERIFY_HOME + $VERIFY_WORKSPACE)"
+  mkdir -p "$VERIFY_HOME" "$VERIFY_WORKSPACE" 2>/dev/null || {
+    echo "cannot create scratch dirs ($VERIFY_HOME, $VERIFY_WORKSPACE)" >&2
+    echo "hint: check ownership/permissions, or point elsewhere:" >&2
+    echo "  HARNESS_VERIFY_DATA_DIR=/tmp/vhome HARNESS_VERIFY_WORKSPACE=/tmp/vws $0" >&2
+    exit 1
+  }
+  # Always remove the scratch container on exit; scratch dirs are removed
+  # below only after a passing run (kept on failure for inspection).
+  trap down_isolated EXIT
+fi
 
 wait_healthy() {
   cid="$(compose ps -q "$SERVICE" 2>/dev/null || true)"
@@ -34,13 +132,6 @@ wait_healthy() {
   compose logs --tail 60 "$SERVICE" >&2 || true
   return 1
 }
-
-if [ ! -f .env ]; then
-  echo "missing .env; run: cp .env.example .env and set OPENCHAMBER_UI_PASSWORD" >&2
-  exit 1
-fi
-
-compose config -q
 
 echo "== stack version"
 test -f VERSION || { echo "missing VERSION file" >&2; exit 1; }
@@ -69,7 +160,7 @@ compose exec -T --user harness "$SERVICE" sh -c '
 
 container_version="$(compose exec -T --user harness "$SERVICE" cat /opt/harness/VERSION 2>/dev/null || echo MISSING)"
 if [ "$container_version" != "$STACK_VERSION" ]; then
-  echo "container stack version ($container_version) != VERSION ($STACK_VERSION); rebuild: docker compose up -d --build" >&2
+  echo "container stack version ($container_version) != VERSION ($STACK_VERSION); rebuild: docker compose build" >&2
   exit 1
 fi
 
@@ -144,6 +235,21 @@ else
   fi
 fi
 
-echo
-echo "ALL CHECKS PASSED"
-echo "Open the UI on the port from HARNESS_PORT in .env and sign in with OPENCHAMBER_UI_PASSWORD."
+if [ "$MODE" = "isolated" ]; then
+  echo "== removing isolated stack"
+  # Explicit down before dropping the EXIT trap; the trap is a backstop only.
+  down_isolated
+  trap - EXIT
+  if [ "$VERIFY_AUTO" -eq 1 ]; then
+    rm -rf "$VERIFY_ROOT"
+    echo "scratch state removed: $VERIFY_ROOT"
+  else
+    echo "custom scratch state kept: $VERIFY_HOME $VERIFY_WORKSPACE"
+  fi
+  echo
+  echo "ALL CHECKS PASSED (primary harness untouched)"
+else
+  echo
+  echo "ALL CHECKS PASSED"
+  echo "Open the UI on the port from HARNESS_PORT in .env and sign in with OPENCHAMBER_UI_PASSWORD."
+fi
