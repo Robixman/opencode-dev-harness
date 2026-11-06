@@ -183,14 +183,14 @@ compose exec -T --user harness "$SERVICE" sh -c '
     test -r "/opt/harness/pii-plugin/$f"
   done
   jq -e --arg pkg "/opt/harness/pii-plugin" \
-    "[.plugins[]? | if type == \"string\" then . else .package end] | index($pkg)" \
+    "[.plugins[]? | if type == \"string\" then . else .package end] | index(\$pkg)" \
     "$HOME/.config/opencode/opencode.json" >/dev/null
   jq -e --arg pkg "/opt/harness/pii-plugin" \
-    "(.plugins[]? | select((type == \"object\") and (.package == $pkg))) as $p
-     | ($p.options.failClosed == true)
-       and (($p.options.mode == \"enforce\") or ($p.options.mode == \"audit\"))
-       and (($p.options.vault.path | type) == \"string\")
-       and (($p.options.vault.keyId | type) == \"string\" and ($p.options.vault.keyId | length) > 0)" \
+    "(.plugins[]? | select((type == \"object\") and (.package == \$pkg))) as \$p
+     | (\$p.options.failClosed == true)
+       and ((\$p.options.mode == \"enforce\") or (\$p.options.mode == \"audit\"))
+       and ((\$p.options.vault.path | type) == \"string\")
+       and ((\$p.options.vault.keyId | type) == \"string\" and (\$p.options.vault.keyId | length) > 0)" \
     "$HOME/.config/opencode/opencode.json" >/dev/null
   test -f "${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.ready"
 '
