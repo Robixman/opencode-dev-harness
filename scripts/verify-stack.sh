@@ -204,11 +204,12 @@ if [ -z "$pii_pw" ]; then
   echo "OPENCHAMBER_UI_PASSWORD is empty in .env; cannot warm the plugin" >&2
   exit 1
 fi
-compose exec -T -e OPENCHAMBER_UI_PASSWORD="$pii_pw" --user harness "$SERVICE" sh -c '
+compose exec -T -e PII_WANT=harness.pii -e OPENCHAMBER_UI_PASSWORD="$pii_pw" --user harness "$SERVICE" sh -c '
   jar="$(mktemp "${TMPDIR:-/tmp}/oc-pii-warm.XXXXXX")"
   chmod 600 "$jar"
   trap "rm -f $jar" 0 1 2 15
-  login_json="$(jq -n --arg password "$OPENCHAMBER_UI_PASSWORD" "{password:$password}")"
+  login_json="$(jq -n '{password:env.OPENCHAMBER_UI_PASSWORD}')"
+
   printf "%s" "$login_json" \
     | curl -fsS --max-time 10 -c "$jar" -H "Content-Type: application/json" \
       --data-binary @- http://127.0.0.1:3000/auth/session >/dev/null
@@ -218,7 +219,7 @@ compose exec -T -e OPENCHAMBER_UI_PASSWORD="$pii_pw" --user harness "$SERVICE" s
   while [ "$i" -lt 12 ]; do
     entry="$(curl -fsS --max-time 10 -b "$jar" --get --data-urlencode "location[directory]=/workspace" \
       http://127.0.0.1:3000/api/plugin 2>/dev/null \
-      | jq -c --arg want harness.pii ".data[] | select(.id == $want)" 2>/dev/null || true)"
+      | jq -c ".data[] | select(.id == env.PII_WANT)" 2>/dev/null || true)"
     status="$(printf "%s" "$entry" | jq -r "select(type == \"object\") | .state.status" 2>/dev/null || true)"
     if [ "$status" = "active" ]; then
       echo "plugin harness.pii active"
