@@ -66,7 +66,7 @@ facts are recorded below; the original plan file is intentionally left unchanged
 | Gate | Result |
 |---|---|
 | `node seed/pii-plugin/self-test.ts` | 32/32 PASS (adds the production subagent/`EMAILEMAIL` repro, second-chance retokenize, closing-event, tool-input and seeded-index checks) |
-| `node scratch/pii-eval/eval.mjs` (offline) | PASS pattern precision 1.000 ≥ 0.95, recall 1.000 ≥ 0.90; PERSON/ORG explicitly **not measured** offline (no NER in the embedded engine). With a loopback analyzer stub the same gate scores real spans (PERSON 6/6) and a mid-run analyzer error fails the run. NER false positives are reported separately from the pattern tier. |
+| `node scratch/pii-eval/eval.mjs` (offline) | PASS pattern precision 1.000 ≥ 0.95, recall 1.000 ≥ 0.90; PERSON/ORG explicitly **not measured** offline (no NER in the embedded engine). With `--analyzer-url` the pattern tier still scores the embedded engine and the analyzer contributes NER-only spans (loopback stub: PERSON 6/6); a mid-run analyzer error fails the run. NER false positives are reported separately from the pattern tier. |
 | `node extensions/pii-restore/service/self-test.js` | 5/5 PASS |
 | Syntax (`node --check`, all plugin files) | PASS |
 | Oracle gate | PLAN MET WITH DOCUMENTED DEVIATIONS; no code defect |

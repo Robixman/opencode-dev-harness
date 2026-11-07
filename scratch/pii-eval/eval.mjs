@@ -8,10 +8,14 @@
  *              internal IDs (EMP, OP, SKU, ORDER, BIN, SITE, TENANT)
  *     ner      PERSON / ORGANIZATION names
  *   Pattern precision >= 0.95 and recall >= 0.90 are enforced by default.
- *   PERSON/ORGANIZATION recall is a Presidio-NER gate and is enforced only when
- *   --analyzer-url is supplied. Offline the embedded pattern engine has no NER,
- *   so the tier is reported as unmeasured instead of scoring a synthetic
- *   gazetteer against itself. The real NER comes from the sidecar.
+ *   The pattern tier is scored by the embedded pattern engine only; analyzer
+ *   pattern recognizers are a separate production layer and are not mixed into
+ *   this gate (their false positives are over-redaction, not pattern-engine
+ *   failures). PERSON/ORGANIZATION recall is a Presidio-NER gate and is
+ *   enforced only when --analyzer-url is supplied: the analyzer contributes
+ *   NER spans only, scored against the NER tier. Offline the embedded pattern
+ *   engine has no NER, so the tier is reported as unmeasured instead of
+ *   scoring a synthetic gazetteer against itself.
  *
  *   The corpus also contains negatives: code identifiers, TYPE_<12hex>
  *   placeholders, allowlisted private IPs (10/172.16/192.168), common-word
@@ -150,6 +154,10 @@ const TOKEN_TYPES = {
 
 const SYNTHETIC_PERSONS = ['Jana Kowalska', 'Jürgen Müller', 'Anna Wolf', 'Hans Mueller']
 const SYNTHETIC_ORGS = ['Acme Logistics GmbH', 'Nordic Freight AB']
+
+/** NER types only: the pattern tier is scored by the embedded engine. */
+const ANALYZER_NER_TYPES = new Set(['PERSON', 'ORGANIZATION', 'LOCATION'])
+const ANALYZER_NER_ENTITIES = ['PERSON', 'LOCATION', 'ORGANIZATION']
 
 /** Same entity list the production plugin sends to /analyze. */
 const ANALYZER_ENTITIES = [
@@ -944,14 +952,14 @@ async function main() {
   let analyzerFailed = false
   const scoredDetector = analyzerUrl
     ? {
-        label: `${detector.label} + analyzer ${analyzerUrl}`,
+        label: `${detector.label} + analyzer NER ${analyzerUrl}`,
         detect: async (text, opts) => {
           let analyzerSpans = []
           try {
             analyzerSpans = normalizeExternal(
-              await sidecarAnalyze(analyzerUrl, text, ANALYZER_ENTITIES),
+              await sidecarAnalyze(analyzerUrl, text, ANALYZER_NER_ENTITIES),
               text
-            )
+            ).filter((span) => ANALYZER_NER_TYPES.has(span.type))
           } catch (error) {
             analyzerFailed = true
             if (requireAnalyzer) fail(`analyzer scoring failed: ${error.message}`)

@@ -11,6 +11,10 @@ value with production data.
   recognizers (email, phone, credit card, IBAN, public IP, secret, internal IDs
   `EMP`/`OP`/`SKU`/`ORDER`/`BIN`/`SITE`/`TENANT`); `tier=ner` covers
   `PERSON`/`ORGANIZATION` names. Negative cases must produce zero detections.
+  The pattern tier is scored by the embedded `patterns.ts` engine only; the
+  analyzer's pattern recognizers are a separate production layer and are not
+  mixed into that gate. With `--analyzer-url`, the analyzer contributes only
+  `PERSON`/`LOCATION`/`ORGANIZATION` spans to the NER tier.
 - `eval.mjs` — offline, dependency-free scorer plus the mode/second-chance/
   fail-closed contract checks.
 
