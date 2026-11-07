@@ -132,6 +132,29 @@ if [ "$MODE" = "isolated" ]; then
     echo "  HARNESS_VERIFY_DATA_DIR=/tmp/vhome HARNESS_VERIFY_WORKSPACE=/tmp/vws $0" >&2
     exit 1
   }
+  # Isolated stacks verify the enforce fail-closed path, which needs key
+  # material the operator may not have configured. Mint ephemeral synthetic
+  # test keys for this run only (process env, never written to .env); an
+  # operator-provided value is always honored. --live never mints: it must
+  # prove the real configuration starts.
+  if [ -z "${HARNESS_PII_TOKEN_KEY:-}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      HARNESS_PII_TOKEN_KEY="$(openssl rand -hex 32)"
+    else
+      HARNESS_PII_TOKEN_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    export HARNESS_PII_TOKEN_KEY
+    echo "PII: minted ephemeral HARNESS_PII_TOKEN_KEY for the isolated stack (not stored)"
+  fi
+  if [ -z "${HARNESS_PII_RESTORE_SECRET:-}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      HARNESS_PII_RESTORE_SECRET="$(openssl rand -hex 32)"
+    else
+      HARNESS_PII_RESTORE_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    export HARNESS_PII_RESTORE_SECRET
+    echo "PII: minted ephemeral HARNESS_PII_RESTORE_SECRET for the isolated stack (not stored)"
+  fi
   # Always remove the scratch container on exit; scratch dirs are removed
   # below only after a passing run (kept on failure for inspection).
   trap down_isolated EXIT
