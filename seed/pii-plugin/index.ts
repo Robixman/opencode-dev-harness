@@ -16,6 +16,7 @@ import { Effect } from "effect"
 import { AuditLog } from "./audit.ts"
 import { LruCache, SessionSkip } from "./cache.ts"
 import { loadConfig, loadTokenKey, deriveRestoreSecret } from "./config.ts"
+import { startHeartbeat } from "./heartbeat.ts"
 import { adHocRecognizers, loadPatternEngine } from "./patterns.ts"
 import { startRestoreServer } from "./restore-server.ts"
 import { runPrimarySeam, runSecondChance, safeError } from "./seams.ts"
@@ -121,5 +122,11 @@ export default {
 
       yield* ctx.session.hook("context", (event) => contextHook(event, runtime))
       yield* ctx.session.hook("http.request", (event) => httpHook(event, runtime))
+
+      // Liveness proof for the verify gate: config presence cannot show the
+      // hook loaded, but a fresh heartbeat can. Best-effort by design.
+      const stopHeartbeat = startHeartbeat()
+      yield* Effect.addFinalizer(() => Effect.sync(stopHeartbeat))
+      log("heartbeat started")
     }),
 }

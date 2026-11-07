@@ -37,6 +37,7 @@ used: the first two run pre-persist (they would redact the UI transcript), and
 | `vault.ts` | append-only AES-256-GCM JSONL vault, data-key files, rotation, exact lookup |
 | `audit.ts` | append-only audit JSONL with keyed `value_hmac` and no raw values |
 | `cache.ts` | LRU analysis cache and per-session part-skip set |
+| `heartbeat.ts` | liveness beat file for the verify gate (best-effort, unref'd 60s timer) |
 | `restore-server.ts` | loopback `127.0.0.1:7331` `/restore` endpoint, shared-secret auth |
 | `config.ts` | environment schema, token-key loading, restore-secret derivation |
 | `self-test.ts` | offline synthetic acceptance test |

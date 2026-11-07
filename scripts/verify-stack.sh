@@ -345,26 +345,39 @@ PII_PLUGIN_CHECK
   echo "PII plugin registered in the global opencode.json (mode=$pii_mode)"
 
   # Plugin-loaded assertion: the readiness marker proves the entrypoint
-  # registered and exported the contract. When the plugin also writes a
-  # heartbeat, its freshness proves the OpenCode process loaded the hook; a
-  # missing heartbeat is reported, not failed, because that is a plugin-side
-  # detail the entrypoint cannot fabricate.
-  compose exec -T --user harness "$SERVICE" sh -s <<'PII_HEARTBEAT_CHECK'
+  # registered and exported the contract, but only a fresh heartbeat proves
+  # the OpenCode process loaded the hook. The entrypoint clears leftovers at
+  # boot, so absent means "never loaded this boot" and stale means "loaded
+  # and then died". Poll briefly: OpenChamber starts OpenCode asynchronously
+  # after container start, so the first beat can lag behind container health.
+  pii_beat_ok=0
+  pii_beat_tries=0
+  while [ "$pii_beat_tries" -lt 12 ]; do
+    if compose exec -T --user harness "$SERVICE" sh -s <<'PII_BEAT_POLL' 2>/dev/null; then
 set -eu
 beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
+test -f "$beat"
+age=$(($(date +%s) - $(stat -c %Y "$beat" 2>/dev/null || echo 0)))
+test "$age" -le 300
+PII_BEAT_POLL
+      pii_beat_ok=1
+      break
+    fi
+    pii_beat_tries=$((pii_beat_tries + 1))
+    sleep 5
+  done
+  if [ "$pii_beat_ok" != "1" ]; then
+    compose exec -T --user harness "$SERVICE" sh -s <<'PII_BEAT_DIAGNOSE' >&2 || true
+beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
 if [ -f "$beat" ]; then
-  now="$(date +%s)"
-  mtime="$(stat -c %Y "$beat" 2>/dev/null || echo 0)"
-  age=$((now - mtime))
-  if [ "$age" -gt 300 ]; then
-    echo "PII plugin heartbeat is stale (${age}s); the hook is not loaded" >&2
+  echo "PII plugin heartbeat is stale ($(($(date +%s) - $(stat -c %Y "$beat" 2>/dev/null || echo 0)))s); the hook loaded and then died" >&2
+else
+  echo "PII plugin heartbeat absent after 60s; the hook never loaded this boot (check the OpenCode log for harness-pii errors)" >&2
+fi
+PII_BEAT_DIAGNOSE
     exit 1
   fi
-  echo "PII plugin heartbeat fresh (${age}s)"
-else
-  echo "PII plugin heartbeat not present; load asserted by config + readiness marker"
-fi
-PII_HEARTBEAT_CHECK
+  echo "PII plugin heartbeat fresh; hook loaded"
 
   # Folder install is asynchronous (the entrypoint waits for /health first).
   pii_restore_ready=0

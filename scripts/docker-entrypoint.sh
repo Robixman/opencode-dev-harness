@@ -345,6 +345,12 @@ mkdir -p "$(dirname "$PII_HEARTBEAT")" "$(dirname "$PII_READY")" 2>/dev/null || 
   exit 1
 }
 
+# A leftover heartbeat from a previous boot would make the verify gate read a
+# stale file as "hook died". Clear it so absent means "not loaded yet" and
+# stale (written this boot, then old) means "loaded and then died". The plugin
+# rewrites it within a minute of the OpenCode process loading the hook.
+rm -f "$PII_HEARTBEAT" 2>/dev/null || true
+
 if [ "$PII_MODE" = "off" ]; then
   pii_unregister_plugin
   pii_write_ready

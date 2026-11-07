@@ -523,6 +523,24 @@ async function main() {
     assert.equal([...rawByToken.values()].sort().join(","), "one@example.com,two@example.com")
   })
 
+  await check("heartbeat writes a fresh beat file and stops cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pii-heartbeat-"))
+    const path = join(dir, "harness", "pii-plugin.heartbeat")
+    const { startHeartbeat, heartbeatPath } = await import("./heartbeat.ts")
+    assert.equal(
+      heartbeatPath({ HARNESS_PII_HEARTBEAT: path }),
+      path,
+      "explicit HARNESS_PII_HEARTBEAT wins",
+    )
+    const stop = startHeartbeat({ path, intervalMs: 50 })
+    const first = statSync(path).mtimeMs
+    assert.ok(Date.now() - first < 10_000, "initial beat is fresh")
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const second = statSync(path).mtimeMs
+    assert.ok(second >= first, "interval beat refreshes the file")
+    stop()
+  })
+
   await check("analyzer client sends the required request and reads names-only /recognizers", async () => {
     let seen = null
     const server = http.createServer((request, response) => {
