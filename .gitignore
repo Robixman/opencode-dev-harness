@@ -4,6 +4,9 @@
 # Persisted harness state (contains auth tokens and session data)
 data/
 
+# Local verification evidence (production screenshots/report)
+tmp2/
+
 # Default bind-mounted work directory
 workspace/
 
@@ -13,3 +16,4 @@ workspace/
 # BEGIN oh-my-opencode-slim clonedeps
 .slim/clonedeps/repos/
 # END oh-my-opencode-slim clonedeps
+.slim/deepwork/
