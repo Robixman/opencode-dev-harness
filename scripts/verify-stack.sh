@@ -285,8 +285,10 @@ fi
 
 echo "== seeded configuration"
 compose exec -T --user harness "$SERVICE" sh -c '
+  set -e
   test -f "$HOME/.config/opencode/opencode.json" -o -f "$HOME/.config/opencode/opencode.jsonc"
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
+  jq -e ".presets[\"default-go\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
   test -d "$HOME/.config/openchamber"
 '
 echo "config seed present"
@@ -615,7 +617,9 @@ wait_healthy
 echo "== checking state after recreation"
 compose exec -T --user harness "$SERVICE" sh -c "test -f $MARKER"
 compose exec -T --user harness "$SERVICE" sh -c '
+  set -e
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
+  jq -e ".presets[\"default-go\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
   test -d "$HOME/.config/openchamber"
 '
 echo "marker survived: $MARKER"
@@ -650,6 +654,13 @@ if ! grep -q 'HARNESS_SMALL_MODEL' scripts/docker-entrypoint.sh ||
   exit 1
 fi
 echo "entrypoint small-model hook present"
+
+if ! grep -q 'default-go preset backfill' scripts/docker-entrypoint.sh ||
+  ! grep -q 'backfilled default-go preset' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the default-go preset backfill hook" >&2
+  exit 1
+fi
+echo "entrypoint default-go preset backfill hook present"
 
 if ! grep -q 'HARNESS_PII_MODE' scripts/docker-entrypoint.sh ||
   ! grep -q 'pii_register_plugin' scripts/docker-entrypoint.sh ||

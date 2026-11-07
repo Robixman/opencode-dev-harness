@@ -15,12 +15,37 @@
 #   ${REGISTRY:-}/ai-harness-pii-analyzer:<version>
 # Use the same references in deploy/.env (HARNESS_IMAGE / HARNESS_PII_IMAGE).
 #
-# Build args are read from the environment / .env exactly like Compose does:
+# Build args are read from the environment, or from .env in the repo root
+# (sourced below if present), exactly like Compose:
 # OPENCODE_VERSION, OPENCHAMBER_VERSION, OMO_SLIM_VERSION, OMO_SLIM_PRESET,
 # BUN_VERSION, HARNESS_SMALL_MODEL, HARNESS_SMALL_MODEL_VARIANT, PRESIDIO_REF.
 
 set -eu
 cd "$(dirname "$0")/.."
+
+# Load repo-root .env if present so build pins can live there, like Compose.
+# Explicit environment variables still win, as they do for Compose: values
+# already set here are saved and restored after sourcing, so `${VAR:-default}`
+# below sees the caller's value rather than .env's.
+if [ -f .env ]; then
+  _pins="OPENCODE_VERSION OPENCHAMBER_VERSION OMO_SLIM_VERSION OMO_SLIM_PRESET
+BUN_VERSION HARNESS_SMALL_MODEL HARNESS_SMALL_MODEL_VARIANT PRESIDIO_REF REGISTRY"
+  for _v in $_pins; do
+    eval "_saved_${_v}=\${${_v}-}"
+    eval "_had_${_v}=\${${_v}+1}"
+  done
+  set -a
+  . ./.env
+  set +a
+  for _v in $_pins; do
+    eval "_had=\${_had_${_v}:-}"
+    if [ -n "$_had" ]; then
+      eval "${_v}=\${_saved_${_v}}"
+    fi
+    unset "_saved_${_v}" "_had_${_v}"
+  done
+  unset _pins _v _had
+fi
 
 TAG=""
 PUSH=0
@@ -76,7 +101,7 @@ build_args="
 --build-arg OPENCODE_VERSION=${OPENCODE_VERSION:-2.2.5}
 --build-arg OPENCHAMBER_VERSION=${OPENCHAMBER_VERSION:-2.6.1}
 --build-arg OMO_SLIM_VERSION=${OMO_SLIM_VERSION:-3.0.6}
---build-arg OMO_SLIM_PRESET=${OMO_SLIM_PRESET:-openai}
+--build-arg OMO_SLIM_PRESET=${OMO_SLIM_PRESET:-default-go}
 --build-arg BUN_VERSION=${BUN_VERSION:-1.4.4}
 --build-arg HARNESS_VERSION=${TAG}
 --build-arg HARNESS_SMALL_MODEL=${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}

@@ -8,7 +8,7 @@ FROM node:24-bookworm-slim
 ARG OPENCODE_VERSION=2.2.5
 ARG OPENCHAMBER_VERSION=2.6.1
 ARG OMO_SLIM_VERSION=3.0.6
-ARG OMO_SLIM_PRESET=openai
+ARG OMO_SLIM_PRESET=default-go
 ARG BUN_VERSION=1.4.4
 # Stack version: keep the default in sync with the VERSION file. Baked into
 # the image as an OCI label and /opt/harness/VERSION.

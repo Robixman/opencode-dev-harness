@@ -40,9 +40,12 @@ REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
 
 Tool pins are build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`,
 `OMO_SLIM_VERSION`, `OMO_SLIM_PRESET`, `BUN_VERSION`, `HARNESS_SMALL_MODEL`,
-`HARNESS_SMALL_MODEL_VARIANT`, `PRESIDIO_REF`); set them in the environment
-or `.env` before building. Never build production images from an uncommitted
-tree — tag what you commit.
+`HARNESS_SMALL_MODEL_VARIANT`, `PRESIDIO_REF`). For `build-images.sh`, set them
+in the environment or in the **repo-root** `.env` (sourced by the script); note
+that `deploy/.env` is runtime-only and is *not* read for builds. Explicit
+environment variables override repo-root `.env`. `OMO_SLIM_PRESET` defaults to
+`default-go`, the production standard. Never build production images from an
+uncommitted tree — tag what you commit.
 
 ## 2. Move the images to the target host
 

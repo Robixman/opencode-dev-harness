@@ -80,7 +80,41 @@ if [ -d "$SEED_DIR" ]; then
     || log "warning: some seed files could not be copied"
 fi
 
-# --- 3a. PII redaction: model-bound context only, raw UI ------------------
+# --- 3a. default-go preset backfill ---------------------------------------
+# `cp -a -n` never overwrites, so a home seeded by an older image keeps its
+# existing oh-my-opencode-slim.json and would never gain the default-go preset
+# on upgrade without a wipe. Add only the missing preset entry: `//=` leaves an
+# existing (possibly customised) default-go untouched, and the top-level
+# .preset selection is never changed here. Fail-open: no jq, no source, or no
+# target just leaves the file as is.
+PRESET_SRC="/opt/harness/project-preset.json"
+PRESET_TARGET="$CONFIG_DIR/oh-my-opencode-slim.json"
+if [ -f "$PRESET_SRC" ] && [ -f "$PRESET_TARGET" ] \
+   && command -v jq >/dev/null 2>&1; then
+  PRESET_NAME="$(jq -r '.preset // empty' "$PRESET_SRC" 2>/dev/null)"
+  if [ -n "$PRESET_NAME" ]; then
+    if jq -e --arg n "$PRESET_NAME" '(.presets // {}) | has($n)' \
+         "$PRESET_TARGET" >/dev/null 2>&1; then
+      : # already present (possibly customised): //= below leaves it untouched
+    elif jq --slurpfile p "$PRESET_SRC" \
+         '.presets[$p[0].preset] //= $p[0].presets[$p[0].preset]' \
+         "$PRESET_TARGET" >"$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" 2>/dev/null; then
+      if cmp -s "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" "$PRESET_TARGET"; then
+        rm -f "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp"
+      else
+        mv "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" "$PRESET_TARGET"
+        log "backfilled default-go preset"
+      fi
+    else
+      rm -f "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp"
+      log "warning: could not backfill the default-go preset; leaving the config as is"
+    fi
+  fi
+  unset PRESET_NAME
+fi
+unset PRESET_SRC PRESET_TARGET
+
+# --- 3b. PII redaction: model-bound context only, raw UI ------------------
 # The plugin redacts the *copy* of the transcript that is bound for the model
 # and tokenises the outbound http.request body; the OpenChamber UI transcript
 # is never mutated and /restore maps tokens back for the panel. Registration is
@@ -513,7 +547,7 @@ pii_restore_main() {
   return 0
 }
 
-# --- 3b. small model default (session titles + background tasks) -----------
+# --- 3c. small model default (session titles + background tasks) -----------
 # HARNESS_SMALL_MODEL/HARNESS_SMALL_MODEL_VARIANT (compose/.env) pin the model
 # OpenChamber + OpenCode use for session titles. Without them OpenChamber falls
 # back to a tier scan of the session provider (flash-lite > flash > luna >
@@ -568,7 +602,7 @@ if [ -n "${HARNESS_SMALL_MODEL:-}" ]; then
   esac
 fi
 
-# --- 3c. pinned plugin path -----------------------------------------------
+# --- 3d. pinned plugin path -----------------------------------------------
 # The oh-my-opencode-slim plugin is registered by the absolute path of the
 # image's global install, not its bare npm name. OpenCode resolves a bare
 # package name through the npm registry at runtime: on a fresh home cache a
