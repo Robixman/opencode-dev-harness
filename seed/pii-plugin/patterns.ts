@@ -447,6 +447,95 @@ const NAME_HINTS = [
 ]
 
 /**
+ * Union the embedded harness-only patterns into a synced engine.
+ *
+ * The sidecar registry only knows the recognizers its YAML lists, and a
+ * names-only GET /recognizers payload carries no SECRET entry at all (its
+ * NAME_HINTS have no secret mapping). Building the primary engine from the
+ * synced names alone therefore dropped in-plugin detection entirely: the
+ * SECRET patterns (secret_private_key, secret_cloud_keys) vanished from
+ * production even though they exist in EMBEDDED_RECOGNIZERS. Mirror
+ * adHocRecognizers: always keep the entities the harness defines itself, plus
+ * any builtin entity the sync happened not to return.
+ *
+ * The returned `source` in loadPatternEngine's result is kept as
+ * "sidecar-names" for compatibility; the engine's own label records the union.
+ */
+export function withEmbeddedCustomPatterns(engine) {
+  const patterns = [...(engine?.patterns ?? [])]
+  const seen = new Set()
+  const syncedEntities = new Set()
+  for (const pattern of patterns) {
+    seen.add(`${pattern.entity}\u0000${pattern.name}\u0000${pattern.source}`)
+    syncedEntities.add(pattern.entity)
+  }
+  for (const pattern of fallbackEngine().patterns) {
+    // Every non-builtin entity is harness-owned and must survive a names-only
+    // sync; a builtin is only added back when the sync omitted it.
+    if (BUILTIN_ENTITIES.has(pattern.entity) && syncedEntities.has(pattern.entity)) continue
+    const key = `${pattern.entity}\u0000${pattern.name}\u0000${pattern.source}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    patterns.push(pattern)
+  }
+  return Object.freeze({ source: `${engine?.source ?? "embedded"}+embedded-custom`, patterns })
+}
+
+const EMAIL_VALUE_SOURCE = String.raw`[A-Za-z0-9.!#$%&'*+/^_{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+`
+const EMAIL_VALUE = new RegExp(EMAIL_VALUE_SOURCE)
+const EMAIL_LABEL_PREFIX = /^[A-Za-z][A-Za-z0-9_.-]{1,31}=$/
+const ID_LABEL = /^(?:SKU|EMP(?:LOYEE)?|OPERATOR|OP|ORDER|ORD|BIN|LOCKER|SHELF|SHLF)[ \t]+/i
+const ID_VALUE = new Map([
+  ["SKU", /^[A-Z0-9][A-Z0-9-]{1,19}$/i],
+  ["ORDER", /^[A-Z0-9][A-Z0-9-]{2,23}$/i],
+  ["BIN", /^(?:[A-Z0-9][A-Z0-9-]{0,11}|L[- ]?\d{2,4})$/i],
+  ["EMPLOYEE_ID", /^(?:\d{1,8}|EMP[- ]?\d{2,8}|OP[-_ ]?\d{1,8})$/i],
+])
+
+/**
+ * Shrink an over-wide sidecar span to the value it actually names.
+ *
+ * Presidio's EmailRecognizer uses RFC-5322 atext (which includes "=") and its
+ * PatternRecognizers emit the whole match rather than a capture group, so a
+ * span can swallow a preceding label ("ECHO_ME=..." or "SKU SKU-7781"). The
+ * sidecar deletes recognition_metadata before serializing, so this must key on
+ * the canonical entity type, never the recognizer name.
+ *
+ * Shrink-only by contract: any no-match or invalid input is returned unchanged,
+ * so a detection is never dropped or expanded.
+ */
+export function tightenSidecarSpan(text, type, start, end) {
+  const input = String(text ?? "")
+  const from = Number(start)
+  const to = Number(end)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return { start, end }
+  if (from < 0 || to > input.length || to <= from) return { start, end }
+  const canonical = canonicalEntityType(type)
+  const slice = input.slice(from, to)
+  if (canonical === "EMAIL") {
+    const match = EMAIL_VALUE.exec(slice)
+    if (!match || match.index === 0) return { start: from, end: to }
+    const prefix = slice.slice(0, match.index)
+    if (!EMAIL_LABEL_PREFIX.test(prefix)) return { start: from, end: to }
+    const nextStart = from + match.index
+    const nextEnd = nextStart + match[0].length
+    if (nextStart < from || nextEnd > to || nextEnd <= nextStart) {
+      return { start: from, end: to }
+    }
+    return { start: nextStart, end: nextEnd }
+  }
+  const value = ID_VALUE.get(canonical)
+  if (!value) return { start: from, end: to }
+  const label = ID_LABEL.exec(slice)
+  if (!label) return { start: from, end: to }
+  const remainder = slice.slice(label[0].length)
+  if (remainder === "" || !value.test(remainder)) return { start: from, end: to }
+  const nextStart = from + label[0].length
+  if (nextStart <= from || nextStart >= to) return { start: from, end: to }
+  return { start: nextStart, end: to }
+}
+
+/**
  * Upstream Presidio's GET /recognizers returns recognizer *names* only. Use the
  * names to select the matching embedded definitions; a sidecar that returns full
  * definitions is handled by normalizeRecognizerPayload instead.
@@ -479,7 +568,13 @@ export async function loadPatternEngine({ url, timeoutMs = 3000 } = {}) {
     if (names) {
       const named = compileEngine(definitionsFromNames(names), "sidecar-names")
       if (named.patterns.length > 0) {
-        return { engine: named, source: "sidecar-names", error: null }
+        // A names-only sync must never drop in-plugin detection: keep the
+        // embedded harness-only patterns in the primary engine too.
+        return {
+          engine: withEmbeddedCustomPatterns(named),
+          source: "sidecar-names",
+          error: null,
+        }
       }
     }
     return {

@@ -16,6 +16,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 - **Fail-closed configuration**: Compose interpolation makes `OPENCHAMBER_UI_PASSWORD` mandatory (`:?`); `OPENCODE_CONFIG_DIR` is deliberately left unset to avoid OpenCode loading the same directory twice (it treats the variable as an *additional* config layer).
 - **Pull-based health contract**: the container is healthy only when `http://127.0.0.1:3000/health` returns OK; Compose polls it every 30s and `verify-stack.sh` reads the resulting health status via `docker inspect`.
 - **Declarative build context**: `.dockerignore` excludes the agent workspace (`.opencode/` skills are dev-only for this repo), secrets, state dirs, docs, and codemaps; `seed/` stays in the context as image content.
+- **PII redaction invariants** (`seed/pii-plugin/`, full detail in its README): a names-only sidecar `/recognizers` sync never drops in-plugin detection (the primary engine unions the embedded harness-only `SECRET`/ID patterns); precise internal-ID spans outrank NER `PERSON`/`LOCATION`/`ORG` on overlap; over-wide sidecar spans are tightened before merging (shrink-only, sidecar hits only). The fixture eval pins all three offline via its `sidecar-names parity` gate, and the deployed stub-provider e2e proves them against live traffic.
 
 ## Flow
 

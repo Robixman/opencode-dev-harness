@@ -80,6 +80,16 @@ the reference recognizer must not double-report an IBAN group as a card.
 - **fail-closed** — an unreachable analyzer (deliberately unbound
   `127.0.0.1:1`) rejects a new prompt in enforce; the same outage in shadow
   keeps the text and records the audit.
+- **sidecar-names parity** — replays the exact names-only production sync (the
+  11 recognizer names the deployed sidecar returns) through the plugin's own
+  `definitionsFromNames` + `withEmbeddedCustomPatterns`, and requires: the
+  union engine keeps `SECRET` (`AKIAFAKE…` → `[SECRET_BLOCKED]`, no raw leak);
+  overlapping NER `ORG` + ID spans resolve to the ID token with zero `ORG`
+  tokens; `tightenSidecarSpan("ECHO_ME=jana.kowalska@example.com",
+  "EMAIL_ADDRESS",0,33)` returns `{start:8,end:33}`. This is the regression
+  gate for the 2026-11-07 enforce failure: a names-only sync must never again
+  drop in-plugin detection while the embedded-only pattern tier stays green.
+  Any failure calls `fail()` — a gate, never a `SKIP`.
 
 ## Sidecar-dependent parts (skipped without a daemon)
 

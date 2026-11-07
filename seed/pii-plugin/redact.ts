@@ -4,10 +4,10 @@
  * what stops the two seams from drifting.
  */
 
-import { scan } from "./patterns.ts"
+import { scan, tightenSidecarSpan } from "./patterns.ts"
 import { applyRedactions } from "./tokenize.ts"
 
-function normaliseSidecarHits(hits) {
+function normaliseSidecarHits(hits, text = "") {
   if (!Array.isArray(hits)) return []
   return hits
     .map((hit) => {
@@ -28,6 +28,13 @@ function normaliseSidecarHits(hits) {
         hit.start >= 0 &&
         hit.end > hit.start,
     )
+    .map((hit) => {
+      // Presidio can return over-wide spans (atext "=" in emails, label word in
+      // PatternRecognizer matches). Tighten only sidecar spans; pattern-engine
+      // spans come from scan() and are already exact.
+      const tightened = tightenSidecarSpan(text, hit.type, hit.start, hit.end)
+      return { ...hit, start: tightened.start, end: tightened.end }
+    })
 }
 
 /**
@@ -49,7 +56,7 @@ export function redactText(text, options = {}) {
   if (options.includePatterns !== false && options.engine) {
     spans.push(...scan(input, options.engine))
   }
-  spans.push(...normaliseSidecarHits(options.sidecarHits))
+  spans.push(...normaliseSidecarHits(options.sidecarHits, input))
   return applyRedactions(input, spans, options.tokenService, {
     placeholderRanges: options.placeholderRanges,
     urlRanges: options.urlRanges,

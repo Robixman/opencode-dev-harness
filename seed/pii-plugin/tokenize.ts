@@ -122,13 +122,16 @@ const TYPE_PRIORITY = new Map(
     LOCATION: 55,
     ORG: 55,
     PHONE: 50,
-    EMPLOYEE_ID: 45,
-    SKU: 45,
-    ORDER: 45,
-    SITE: 45,
-    TENANT: 45,
-    SHIFT: 45,
-    BIN: 45,
+    // Internal-ID family: above PERSON/LOCATION/ORG so a precise recognizer
+    // beats a broader NER span over the same range, but below IP_ADDRESS (70)
+    // and the secret/email classes (90/100).
+    EMPLOYEE_ID: 65,
+    SKU: 65,
+    ORDER: 65,
+    SITE: 65,
+    TENANT: 65,
+    SHIFT: 65,
+    BIN: 65,
   }),
 )
 

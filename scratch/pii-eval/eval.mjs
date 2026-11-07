@@ -828,7 +828,7 @@ function assert(condition, message) {
   if (!condition) fail(message)
 }
 
-async function offlineContractChecks(meta) {
+async function offlineContractChecks(meta, pluginDir) {
   const key = 'pii-eval-synthetic-key'
   const keyAlt = 'pii-eval-synthetic-key-2'
   const leak = 'leak: ana.kowalska@example.com card 4111 1111 1111 1111'
@@ -907,6 +907,134 @@ async function offlineContractChecks(meta) {
   const shadowOutage = await guardPrompt(leak, { mode: 'shadow', analyzer: stoppedAnalyzer })
   assert(shadowOutage.text === leak && shadowOutage.replaced === false, 'shadow outage changed text')
   assert(shadowOutage.audits.length === 2, 'shadow outage did not audit both seams')
+
+  // Sidecar-names parity (required, offline): production GET /recognizers
+  // returns only recognizer names, and that list has no SECRET entry. Replay
+  // the exact names-only sync in-process through the plugin's own exports so a
+  // green fixture eval can never again miss a dropped SECRET or an NER ORG
+  // span outranking a precise internal ID. No network, no analyzer.
+  try {
+    const pluginRoot = pluginDir || path.join(REPO_ROOT, 'seed', 'pii-plugin')
+    const pluginPatterns = await import(
+      pathToFileURL(path.join(pluginRoot, 'patterns.ts')).href
+    )
+    const pluginTokenize = await import(
+      pathToFileURL(path.join(pluginRoot, 'tokenize.ts')).href
+    )
+    for (const name of [
+      'definitionsFromNames',
+      'withEmbeddedCustomPatterns',
+      'compileEngine',
+      'fallbackEngine',
+      'scan',
+      'tightenSidecarSpan'
+    ]) {
+      if (typeof pluginPatterns[name] !== 'function') {
+        fail(`sidecar-names parity: plugin export ${name} missing`)
+      }
+    }
+    if (typeof pluginTokenize.createTokenService !== 'function' || typeof pluginTokenize.applyRedactions !== 'function') {
+      fail('sidecar-names parity: plugin tokenize exports missing')
+    }
+
+    // Exact 11 names the deployed sidecar returns. It carries no SECRET hint.
+    const productionNames = [
+      'HarnessBinRecognizer',
+      'CreditCardRecognizer',
+      'PhoneRecognizer',
+      'HarnessSkuRecognizer',
+      'IpRecognizer',
+      'HarnessOperatorIdRecognizer',
+      'EmailRecognizer',
+      'HarnessOrderIdRecognizer',
+      'IbanRecognizer',
+      'HarnessEmployeeIdRecognizer',
+      'SpacyRecognizer'
+    ]
+    const named = pluginPatterns.compileEngine(
+      pluginPatterns.definitionsFromNames(productionNames),
+      'sidecar-names'
+    )
+    assert(named.patterns.length > 0, 'sidecar-names parity: named-only engine is empty')
+    assert(
+      !named.patterns.some((pattern) => pattern.entity === 'SECRET'),
+      'sidecar-names parity: fixture names unexpectedly sync SECRET'
+    )
+    assert(
+      pluginPatterns.fallbackEngine().patterns.some((pattern) => pattern.entity === 'SECRET'),
+      'sidecar-names parity: embedded engine lost SECRET'
+    )
+    const union = pluginPatterns.withEmbeddedCustomPatterns(named)
+    assert(
+      union.patterns.some((pattern) => pattern.entity === 'SECRET'),
+      'sidecar-names parity: union engine lost SECRET after a names-only sync'
+    )
+
+    const tokenService = pluginTokenize.createTokenService({
+      key: 'pii-eval-synthetic-key',
+      scope: 'global'
+    })
+    const secretText = 'key AKIAFAKE1234567890AB'
+    const secretSpans = pluginPatterns.scan(secretText, union)
+    assert(
+      secretSpans.some((span) => span.type === 'SECRET'),
+      'sidecar-names parity: union engine did not detect the AWS key'
+    )
+    const secretOut = pluginTokenize.applyRedactions(secretText, secretSpans, tokenService)
+    assert(secretOut.text.includes('[SECRET_BLOCKED]'), 'sidecar-names parity: SECRET was not blocked')
+    assert(
+      !secretOut.text.includes('AKIAFAKE1234567890AB'),
+      'sidecar-names parity: raw AWS key leaked'
+    )
+
+    // NER ORG (priority 55) overlaps a precise EMPLOYEE_ID/SKU span. The ID
+    // must win and no ORG token may be minted.
+    const idText = 'op_7781 SKU-7781'
+    const opStart = idText.indexOf('op_7781')
+    const skuStart = idText.indexOf('SKU-7781')
+    const idOut = pluginTokenize.applyRedactions(
+      idText,
+      [
+        { start: opStart, end: opStart + 7, type: 'ORG', score: 0.85 },
+        { start: opStart, end: opStart + 7, type: 'EMPLOYEE_ID', score: 0.9 },
+        { start: skuStart, end: skuStart + 8, type: 'ORG', score: 0.85 },
+        { start: skuStart, end: skuStart + 8, type: 'SKU', score: 0.9 }
+      ],
+      tokenService
+    )
+    assert(
+      idOut.decisions.every((decision) => decision.entity_type !== 'ORG'),
+      'sidecar-names parity: ORG outranked a precise internal ID'
+    )
+    assert(
+      idOut.decisions.some(
+        (decision) => decision.entity_type === 'EMPLOYEE_ID' && /^EMP_[0-9A-F]{12}$/.test(decision.token)
+      ),
+      'sidecar-names parity: EMPLOYEE_ID did not win the overlap'
+    )
+    assert(
+      idOut.decisions.some(
+        (decision) => decision.entity_type === 'SKU' && /^SKU_[0-9A-F]{12}$/.test(decision.token)
+      ),
+      'sidecar-names parity: SKU did not win the overlap'
+    )
+    assert(!/\bORG_[0-9A-F]{12}\b/.test(idOut.text), 'sidecar-names parity: an ORG token was minted')
+
+    const tightened = pluginPatterns.tightenSidecarSpan(
+      'ECHO_ME=jana.kowalska@example.com',
+      'EMAIL_ADDRESS',
+      0,
+      33
+    )
+    assert(
+      tightened.start === 8 && tightened.end === 33,
+      `sidecar-names parity: EMAIL span not tightened (${tightened.start}-${tightened.end})`
+    )
+
+    console.log('  sidecar-names parity: SECRET blocked, ID > ORG, EMAIL span tightened')
+  } catch (error) {
+    fail(`sidecar-names parity failed: ${error.message}`)
+  }
 
   console.log('  off: no analyzer call, text unchanged')
   console.log('  shadow: both seams audited, text unchanged')
@@ -1030,7 +1158,13 @@ async function main() {
 
   console.log('')
   console.log('MODE CONTRACT (offline)')
-  await offlineContractChecks(meta)
+  // Same plugin-root resolution the live contract replay uses: the detector's
+  // own directory when it is the in-repo engine, else seed/pii-plugin.
+  const offlinePluginDir =
+    external?.status === 'ok' && external?.path
+      ? path.dirname(external.path)
+      : path.join(REPO_ROOT, 'seed', 'pii-plugin')
+  await offlineContractChecks(meta, offlinePluginDir)
 
   const failures = []
   if (pattern.precision < thresholds.patternPrecision) {

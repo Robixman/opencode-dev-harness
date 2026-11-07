@@ -231,6 +231,31 @@ pattern families are active. If the sidecar is unreachable at boot, the full
 embedded recognizer copy is used; live `/analyze` calls still provide NER and
 sidecar-only recognizers.
 
+A names-only sync must never drop in-plugin detection: the primary engine is
+the synced set **plus the embedded harness-only patterns** (`SECRET`,
+`EMPLOYEE_ID`, `SKU`, `ORDER`, `SITE`, `TENANT`, `SHIFT`, `BIN`, and any
+builtin family the sync omitted). `withEmbeddedCustomPatterns()` enforces the
+union and de-duplicates by entity + pattern name + source — the same guarantee
+`adHocRecognizers()` already gives the per-request set, extended to the engine
+that actually scans provider-bound text. Without it a production sync silently
+lost every `SECRET` pattern (the registry has no secret recognizer) while
+offline runs still caught them.
+
+Overlapping spans resolve by entity priority: `SECRET` (100) > `EMAIL` (90) >
+`CREDIT_CARD` (80) > `IBAN` (75) > `IP_ADDRESS` (70) > the internal-ID family
+(`EMPLOYEE_ID`, `SKU`, `ORDER`, `SITE`, `TENANT`, `SHIFT`, `BIN`: 65) >
+`PERSON` (60) > `LOCATION`/`ORG` (55) > `PHONE` (50). The IDs deliberately
+outrank NER `PERSON`/`LOCATION`/`ORG` so a precise recognizer beats a broader
+NER span over the same range (`SKU-7781` mints `SKU_…`, not `ORG_…`).
+
+Sidecar spans are tightened before merging (`tightenSidecarSpan()`, sidecar
+hits only — pattern-engine spans are already exact): a strict in-plugin email
+match shrinks a Presidio span whose RFC-5322 `atext` class swallowed a `LABEL=`
+prefix (`ECHO_ME=jana@…` → the 25-char address, marker kept), and a
+whitespace-separated ID label is stripped when the remainder still matches the
+value pattern (`SKU SKU-7781` → `SKU-7781`). Tightening only ever shrinks; a
+no-match returns the span unchanged so a detection is never dropped.
+
 The ad-hoc set sent with every `/analyze` call is the synced engine **plus the
 embedded recognizers**: the sidecar registry cannot know entities the harness
 defines itself (`SITE`, `TENANT`, `SECRET`, `SHIFT`, …), so building the set
