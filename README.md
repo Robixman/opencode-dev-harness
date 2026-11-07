@@ -225,9 +225,17 @@ sessions.
 ## Configuration notes
 
 - **OpenCode config**: `./data/home/.config/opencode/opencode.json` (JSONC is
-  also supported). The generated file lists `oh-my-opencode-slim` as a plugin,
-  enables LSP and disables the CLI's self-update so versions stay tied to the
-  image. Project-level config in `/workspace/.opencode/` is also picked up.
+  also supported). The generated file lists `oh-my-opencode-slim` as a plugin
+  by absolute path (`/usr/local/lib/node_modules/oh-my-opencode-slim`), so the
+  plugin loads from the image and never resolves through the npm registry at
+  runtime — a bare package name made first boots depend on (and hang on) the
+  registry and drifted the plugin off the pinned version. It also enables LSP
+  and disables the CLI's self-update so versions stay tied to the image.
+  Model metadata comes from the models.dev snapshot bundled with the pinned
+  OpenCode build (set `HARNESS_MODELS_FETCH=1` in `.env` to fetch the live
+  catalog instead; on networks that silently drop outbound traffic the fetch
+  stalls boot for minutes). Project-level config in `/workspace/.opencode/`
+  is also picked up.
 - **oh-my-opencode-slim config**:
   `./data/home/.config/opencode/oh-my-opencode-slim.json`. Background subagents
   and keyless websearch are enabled through container environment variables, so
@@ -310,7 +318,7 @@ credentials. Treat it like a shell account.
 - `./data/home` holds provider tokens (`auth.json`) and UI auth; keep it out of
   version control and backups you share.
 
-## PII redaction (Plan-B sketch)
+## PII redaction (Pass 1 shipped; plan review in `PLAN-REVIEW-pii.md`)
 
 Model-provider-bound context is redacted; the OpenChamber UI keeps showing raw
 text. A Presidio analyzer sidecar (`pii-analyzer`, internal-only port 3000)
@@ -320,11 +328,20 @@ detects spans; the no-build `seed/pii-plugin` replaces them in the
 tokenizes anything the primary seam missed — it never blocks. Mappings live in
 an AES-256-GCM vault journal (`~/.local/share/pii-plugin/`, mode 0600);
 `/restore` on loopback `:7331` (shared-secret header) backs the `pii-restore`
-rail panel's restored view. `HARNESS_PII_MODE=enforce` (default, primary
+rail panel's restored view. Tokens a model copies into its output or a tool
+argument are restored from the vault before persistence (`http.response`,
+streaming) and before execution (`tool.execute.before`), so the transcript stays
+raw and subagents/tools receive real values; `HARNESS_PII_RESTORE_OUTPUT=0`
+disables that, and `HARNESS_PII_HTTP_ONLY=1` keeps provider transport on HTTP so
+the streaming restore always applies. `HARNESS_PII_MODE=enforce` (default, primary
 fail-closed) / `shadow` (audit both seams, replace neither) / `off`.
 Public IPs are blocked (`[IP_BLOCKED]`), private ranges allowlisted, URLs kept.
-Synthetic fixtures only: `node scratch/pii-eval/eval.mjs`. Full image build +
-live verify owed on a Docker host.
+Synthetic fixtures only: `node scratch/pii-eval/eval.mjs` (offline fixture
+thresholds pass; the in-container run against the real sidecar is part of the
+live gate). `scripts/verify-stack.sh` is the stack gate; `scripts/verify-restore-path.ts`
+verifies the restore chain against a deployed instance. The scripted
+stub-provider e2e is still a placeholder and the restore build has not yet had
+its own `--live` run — both are listed in `PLAN-REVIEW-pii.md`.
 
 ## Troubleshooting
 
@@ -332,8 +349,9 @@ live verify owed on a Docker host.
 |---|---|
 | `permission denied` writing in `/workspace` | Set `PUID`/`PGID` to `id -u`/`id -g`, then `docker compose up -d`. If files are owned by another user, chown them on the host once. |
 | Compose: `Set OPENCHAMBER_UI_PASSWORD in .env` | `cp .env.example .env` and set a password. |
-| UI loads but sessions fail with "OpenCode is restarting" | Wait for the managed server; check `docker compose logs -f harness`. Usually a provider/model error or a first-start plugin fetch. |
-| Agents fail: plugin not found | First start needs network to fetch `oh-my-opencode-slim` into `~/.cache/opencode`. Check connectivity, then `docker compose restart harness`. |
+| UI loads but sessions fail with "OpenCode is restarting" | Wait for the managed server; check `docker compose logs -f harness`. Usually a provider/model error or the config-reload restart window. |
+| Agents fail: plugin not found, boot hangs on a blocked registry | Should not happen: the image registers `oh-my-opencode-slim` by absolute path (`/usr/local/lib/node_modules/oh-my-opencode-slim`), not by npm name, and the entrypoint re-applies that pin to older homes on every start. Check `~/.config/opencode/opencode.json`: a bare `"oh-my-opencode-slim"` string means a pre-pin home — restart the container, or re-apply the path by hand. |
+| Settings → Providers: "Failed to load provider authentication methods" | The browser is scoping requests to a directory that does not exist in the container (OpenCode answers `LocationNotFoundError` as HTTP 404). OpenChamber stores the last directory in browser `localStorage`, not in the bind mount, so it survives recreates. Switch the working directory to `/workspace`, or clear `lastDirectory`/`homeDirectory` in DevTools → Application → Local Storage. |
 | `oh-my-opencode-slim` agents have unavailable models | Edit `oh-my-opencode-slim.json` (or `/preset`) after authenticating the provider listed in the preset. |
 | TUI complains about no TTY | Use `docker compose exec --user harness harness opencode` from a real terminal, or use the terminal panel in OpenChamber. |
 | Git says "dubious ownership" in the workspace | The image sets `safe.directory = *` in `~/.gitconfig`; if you replaced it, add that entry. |
@@ -424,7 +442,7 @@ mid-session.
 ├── scripts/build-images.sh     # build/push both production images (versioned tags, multi-arch)
 ├── scripts/release.sh          # cut a release: bump pins, build, verify, commit, tag
 ├── seed/project-preset.json    # default-go preset merged into the image seed
-├── seed/pii-plugin/            # harness-pii plugin: context-only redaction, vault, /restore
+├── seed/pii-plugin/            # harness-pii plugin: tokenise request copy, restore output, vault, /restore
 ├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
 ├── extensions/pii-restore/     # token restore-view rail panel
 ├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)

@@ -1,0 +1,103 @@
+# Plan review — Presidio PII redaction (model-bound context only, raw UI)
+
+Review date: 2026-11-07. Scope: the shipped PII stack in this working tree versus
+the original plan
+`data/home/.config/openchamber/projects/path_L3dvcmtzcGFjZS9vcGVuY29kZS1kZXYtaGFybmVzcw/plans/1794054698633-presidio-pii-redaction-model-bound-context-only-raw-ui.md`.
+Deepwork pass: `presidio-plan-review` (oracle gate attempt 1).
+
+## Verdict
+
+**The plan's product goals are met; the implementation has documented deviations
+and one verification gap.** The provider-bound copy is redacted, the persisted
+transcript stays raw (including model output echoes), restore works for tokens the
+storage lacks, and no restored raw value reaches the provider on the next request.
+The plan's scripted stub-provider e2e is still a placeholder, and the only live
+evidence predates the `http.response` restore build. The plan text's two stale
+facts are recorded below; the original plan file is intentionally left unchanged
+(this document is its addendum).
+
+## Goal / invariant matrix
+
+| Plan | Requirement | Status | Evidence |
+|---|---|---|---|
+| L3 | Redact the model-provider-bound context; transcript raw; restore only where raw is absent from storage | MET | `index.ts` registers `context` + `http.request` (enforce: `http.response`, `tool.execute.before`); `http-restore.ts` restores before persistence |
+| S1 | Presidio sidecar: lg NER, recognizer YAML, internal-only, healthcheck, 2 GB, env knobs | MET | `docker/pii-analyzer.Dockerfile`, `docker/pii-recognizers.yaml`, `docker-compose.yml` |
+| S2 | No-build Effect plugin registered in the managed/project config | MET | `seed/pii-plugin/package.json`, `index.ts`, `scripts/docker-entrypoint.sh` |
+| S3 | `session.context` → `/analyze` → HMAC tokens → vault; LRU cache + per-part skip | MET | `seams.ts`, `analyze-client.ts`, `tokenize.ts`, `vault.ts`, `cache.ts` |
+| S4 | `http.request` second chance: tokenize, never abort; `/recognizers` sync; fail-closed primary only | MET | `seams.ts` second-chance catch; `patterns.ts` fallback/sync; `index.ts` primary death |
+| S5 | Loopback `/restore` + `pii-restore` panel | MET | `restore-server.ts`, `extensions/pii-restore/` |
+| S6 | Fixture eval + stub-provider e2e + live gate | PARTIAL / GAP | Pattern tier passes offline; NER tier needs `--analyzer-url`; stub e2e is a placeholder; live restore build not re-run |
+| S7 | README, `.env.example`, codemap/AGENTS | MET (stale lines fixed this pass) | `README.md`, `.env.example`, `codemap.md`, this document |
+| L42 | Primary redaction only at `session.context`; no redaction in `session.prompt` / `tool.execute.after` | MET | only `context` is registered as a redactor; no prompt/after hooks |
+| L43 | Second chance at `http.request` on the final body; replaced body is sent | MET | `body-rewrite.ts`; host `model-request.ts:334-364` |
+| L44 | Detection in Presidio (patterns + NER), replacement in the plugin, no anonymizer | MET | no anonymizer service; `docker/pii-recognizers.yaml` |
+| L45 | Custom recognizers in YAML + per-request `ad_hoc_recognizers` | MET | `docker/pii-recognizers.yaml`, `analyze-client.ts` |
+| L51 | lg NER for PERSON/LOCATION/ORG, local CPU, not an LLM | MET | sidecar image pin + recognizer conf |
+| L52 | Entity policy: public IP blocked, secrets blocked, IDs tokenized, URLs kept | MET | `tokenize.ts`, `patterns.ts`, fixture eval negatives |
+| L53 | IP allowlist ranges | MET | `config.ts`, `tokenize.ts` |
+| L55 | One global `HARNESS_PII_TOKEN_KEY` | MET | `config.ts` |
+| L56 | Second chance tokenizes, never blocks; secrets blocked; audit `rule=second_chance` | MET | `seams.ts`, `body-rewrite.ts`, `audit.ts` |
+| L57 | Pattern single source from `/recognizers`, embedded fallback | MET | `patterns.ts` |
+| L58 | enforce / shadow / off; fail-closed primary only | MET | `config.ts`, `index.ts`, `seams.ts` |
+| L59 | `HARNESS_PII_TIMEOUT_MS=8000` | MET | `config.ts` |
+| L60 | Append-only vault + audit, 0600, audit never raw | MET (stronger) | `vault.ts` is AES-256-GCM, not plaintext; `audit.ts` uses `value_hmac` |
+| L61 | LRU cache keyed text+policy; per-part skip | MET | `cache.ts` |
+| L94 | Pattern precision ≥0.95 / recall ≥0.90; PERSON recall ≥0.60 | PARTIAL | pattern gate PASS; PERSON gate now requires a real analyzer (this pass) |
+| L95(a)-(f) | Stub-provider e2e assertions | GAP | `verify-stack.sh` e2e is a placeholder and skips |
+| L96 | Live gate | GAP | no Docker here; the restore build has not had its own `--live` run |
+| L105 | Loopback-only restore auth | MET | `restore-server.ts` + secret header |
+
+## Accepted deviations (post-plan)
+
+| Deviation | Why | Safety / docs |
+|---|---|---|
+| `session.http.response` streaming restore (plan L83 said "buffers the stream — do not use") | The plan's claim is wrong for OpenCode v2.2.5: `model-request.ts:355-363` hands a lazy `Stream.toReadableStreamEffect` body, re-wrapped on read; the transform is incremental (one SSE event plus ≤58-char field tails) | `http-restore.ts`; plugin README "Output restore"; per-event fail-open; non-2xx/encoded skip; byte-identical when unchanged |
+| 12-hex tokens (plan L54 says 8) | The code has used 12 hex since the first commit `fb2b521`; all current tokens, the panel regex, eval and self-test use 12. No install ever minted 8-hex tokens | `tokenize.ts`; plan L54 is stale, not a compatibility break |
+| `tool.execute.before` restore | Closes the plan's own L3 "model output echoing tokens" case: subagent prompts and tool arguments need the real value to execute | Copy-on-write; never rejects; never mutates stored parts. It restores, it does not redact, so L42 is intact |
+| `HARNESS_PII_HTTP_ONLY` (force provider transport HTTP) | WebSocket-trace providers bypass `http.response`; forcing HTTP makes the restore seam universal | Default on; env opt-out; an explicit provider config `transport: "websocket"` still wins (config applies after plugin transforms) |
+| Reverse index + second-chance retokenize | Once output/tool restore puts raw back into the transcript, the next provider body must put the exact tokens back | Vault-seeded (NER prefixes), exact-substring, deterministic; bounded 512 entries; residuals documented |
+| Egress carve-out (`webfetch`/`websearch`, env-configurable) | Prevents a model-authored URL/search from sending a restored raw value off-box | `HARNESS_PII_EGRESS_TOOLS`; shell/code-mode egress remains documented |
+| Closing-event SSE ordering (Anthropic/Responses/Gemini) | Held token tails must flush before `content_block_stop` / `.done` / `finishReason` | Tested with interleaved blocks, CRLF, UTF-8, terminal/done fixtures |
+| Encrypted vault | Stronger at-rest protection than the plan's plaintext JSONL | `vault.ts`; same append-only/0600/rotation contract |
+
+## Verification evidence in this pass
+
+| Gate | Result |
+|---|---|
+| `node seed/pii-plugin/self-test.ts` | 32/32 PASS (adds the production subagent/`EMAILEMAIL` repro, second-chance retokenize, closing-event, tool-input and seeded-index checks) |
+| `node scratch/pii-eval/eval.mjs` (offline) | PASS pattern precision 1.000 ≥ 0.95, recall 1.000 ≥ 0.90; PERSON/ORG explicitly **not measured** offline (no NER in the embedded engine). With a loopback analyzer stub the same gate scores real spans (PERSON 6/6) and a mid-run analyzer error fails the run. NER false positives are reported separately from the pattern tier. |
+| `node extensions/pii-restore/service/self-test.js` | 5/5 PASS |
+| Syntax (`node --check`, all plugin files) | PASS |
+| Oracle gate | PLAN MET WITH DOCUMENTED DEVIATIONS; no code defect |
+| Production `tmp2/VERIFY-restore-fixes.md` | D1–D7/P1/P2 PASS, but predates the `http.response` build and did not run `verify-stack.sh` |
+
+## Known issues (ranked)
+
+1. **S6 stub-provider e2e is a placeholder.** `docker-compose.verify.yml`
+   runs `python -m http.server`; `verify-stack.sh` curls it directly (not
+   through OpenCode/plugin) and skips on 404/405. The plan's (a) provider-body
+   assertions, (b) transcript-API-raw, (d) analyzer-stopped, (f) second-chance
+   leak assertions are therefore not genuinely exercised. Needs a real
+   OpenAI-compatible recorder stub + scripted session, run once with Docker.
+2. **Live evidence is one build stale.** Re-run `scripts/verify-stack.sh --live`
+   and `scripts/verify-restore-path.ts` after deploying the restore build; the
+   current `tmp2` report md5s predate it.
+3. **Real-NER fixture gate needs the sidecar.** The offline eval now reports
+   `SKIP` instead of injecting synthetic NER spans (fixed this pass); the
+   in-container `--analyzer-url --require-analyzer` run is the real gate.
+   NER false positives are reported separately from the pattern tier, and an
+   analyzer error during scoring fails the run.
+4. **Plan text stale at L54 (8 hex) and L83 (http.response buffers).** This
+   document is the addendum; update the plan if it is kept as a living doc.
+5. **Residuals:** reverse-index cap/raw-length limits; WS transport when
+   `HARNESS_PII_HTTP_ONLY=0`; `output_text.done` transient delta-tail; shell /
+   code-mode egress; NER recall (as the plan itself acknowledges).
+
+## Next pass
+
+1. Implement the real stub-provider recorder and wire the plan's (a)–(f)
+   assertions through an actual OpenCode session; run the scratch stack once.
+2. Run `verify-stack.sh --live` + `verify-restore-path.ts` on the deployed
+   restore build and record the build ids.
+3. Run the in-container fixture eval with the real analyzer (NER gate).
+4. Fold the plan addendum into the plan document if it stays authoritative.
