@@ -12,8 +12,9 @@ with documented deviations) and attempt 2 (accept with known issues).
 and one verification gap.** The provider-bound copy is redacted, the persisted
 transcript stays raw (including model output echoes), restore works for tokens the
 storage lacks, and no restored raw value reaches the provider on the next request.
-The plan's scripted stub-provider e2e is still a placeholder, and the only live
-evidence predates the `http.response` restore build. The plan text's two stale
+The plan's scripted stub-provider e2e is still a placeholder, and the deployed
+restore build has not yet had its own live run. The isolated-stack fixture gate
+(including the real analyzer's NER tier) now passes. The plan text's two stale
 facts are recorded below; the original plan file is intentionally left unchanged
 (this document is its addendum).
 
@@ -27,7 +28,7 @@ facts are recorded below; the original plan file is intentionally left unchanged
 | S3 | `session.context` → `/analyze` → HMAC tokens → vault; LRU cache + per-part skip | MET | `seams.ts`, `analyze-client.ts`, `tokenize.ts`, `vault.ts`, `cache.ts` |
 | S4 | `http.request` second chance: tokenize, never abort; `/recognizers` sync; fail-closed primary only | MET | `seams.ts` second-chance catch; `patterns.ts` fallback/sync; `index.ts` primary death |
 | S5 | Loopback `/restore` + `pii-restore` panel | MET | `restore-server.ts`, `extensions/pii-restore/` |
-| S6 | Fixture eval + stub-provider e2e + live gate | PARTIAL / GAP | Pattern tier passes offline; NER tier needs `--analyzer-url`; stub e2e is a placeholder; live restore build not re-run |
+| S6 | Fixture eval + stub-provider e2e + live gate | PARTIAL | Fixture eval (including real analyzer NER) passes in the isolated stack; stub e2e is still a placeholder; deployed restore build not re-run |
 | S7 | README, `.env.example`, codemap/AGENTS | MET (stale lines fixed this pass) | `README.md`, `.env.example`, `codemap.md`, this document |
 | L42 | Primary redaction only at `session.context`; no redaction in `session.prompt` / `tool.execute.after` | MET | only `context` is registered as a redactor; no prompt/after hooks |
 | L43 | Second chance at `http.request` on the final body; replaced body is sent | MET | `body-rewrite.ts`; host `model-request.ts:334-364` |
@@ -70,6 +71,7 @@ facts are recorded below; the original plan file is intentionally left unchanged
 | `node extensions/pii-restore/service/self-test.js` | 5/5 PASS |
 | Syntax (`node --check`, all plugin files) | PASS |
 | Oracle gate | PLAN MET WITH DOCUMENTED DEVIATIONS; no code defect |
+| Isolated `scripts/verify-stack.sh` (2026-11-07) | **ALL CHECKS PASSED**: plugin heartbeat, restore health/secret/extension, in-container fixture eval with the real analyzer (pattern tier + NER); stub e2e skipped by design |
 | Production `tmp2/VERIFY-restore-fixes.md` | D1–D7/P1/P2 PASS, but predates the `http.response` build and did not run `verify-stack.sh` |
 
 ## Known issues (ranked)
@@ -83,11 +85,10 @@ facts are recorded below; the original plan file is intentionally left unchanged
 2. **Live evidence is one build stale.** Re-run `scripts/verify-stack.sh --live`
    and `scripts/verify-restore-path.ts` after deploying the restore build; the
    current `tmp2` report md5s predate it.
-3. **Real-NER fixture gate needs the sidecar.** The offline eval now reports
-   `SKIP` instead of injecting synthetic NER spans (fixed this pass); the
-   in-container `--analyzer-url --require-analyzer` run is the real gate.
-   NER false positives are reported separately from the pattern tier, and an
-   analyzer error during scoring fails the run.
+3. **Real-NER fixture gate — closed in the isolated stack.** The offline eval
+   reports `SKIP` (no NER without the sidecar); the in-container
+   `--analyzer-url --require-analyzer` run passed in the 2026-11-07 isolated
+   verify, including the real analyzer's NER tier. Keep it in the live gate.
 4. **Plan text stale at L54 (8 hex) and L83 (http.response buffers).** This
    document is the addendum; update the plan if it is kept as a living doc.
 5. **Residuals:** reverse-index cap/raw-length limits; WS transport when
@@ -100,5 +101,4 @@ facts are recorded below; the original plan file is intentionally left unchanged
    assertions through an actual OpenCode session; run the scratch stack once.
 2. Run `verify-stack.sh --live` + `verify-restore-path.ts` on the deployed
    restore build and record the build ids.
-3. Run the in-container fixture eval with the real analyzer (NER gate).
-4. Fold the plan addendum into the plan document if it stays authoritative.
+3. Fold the plan addendum into the plan document if it stays authoritative.
