@@ -2,7 +2,7 @@
 
 Stack version: `0.0.1` (see `VERSION`).
 
-A single Docker container that runs a complete OpenCode coding harness:
+Two containers that together run a complete OpenCode coding harness:
 
 | Component | Version | Role |
 |---|---|---|
@@ -11,9 +11,19 @@ A single Docker container that runs a complete OpenCode coding harness:
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.6` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
 
-The image is built locally by Compose. Nothing is published. All state lives in
+The stack is **two images** built locally by Compose and running as two
+containers: the harness itself and a Presidio analyzer sidecar used for PII
+detection. Nothing is published. All state lives in
 bind-mounted host directories, so `docker compose down` / `up`, image rebuilds
 and version bumps never lose config, provider logins or sessions.
+
+| Image | Container | Role |
+|---|---|---|
+| `ai-harness:<tag>` | `ai-harness` | UI + agents + `harness-pii` plugin (redaction) |
+| `ai-harness-pii-analyzer:<tag>` | `ai-harness-pii-analyzer` | Presidio sidecar: PII spans only, internal network, no published port |
+
+For a deployment that does not need this repository (production), see
+[Production deployment](#production-deployment).
 
 ```
               host                                  container
@@ -33,8 +43,9 @@ and version bumps never lose config, provider logins or sessions.
 ## Requirements
 
 - Docker Engine with the Compose v2 plugin (`docker compose version`)
-- ~2 GB free disk for the image, network access for the first build and for the
-  first start (npm packages are fetched then)
+- ~4 GB free disk for both images, network access for the first build and for
+  the first start (npm packages are fetched then)
+- The analyzer sidecar runs spaCy `en_core_web_lg` and is limited to 2 GB RSS
 - Linux host recommended. macOS/Windows work through Docker Desktop, but file
   ownership options (`PUID`/`PGID`) matter less there.
 
@@ -194,6 +205,14 @@ docker compose up -d --build
 docker compose build --no-cache
 docker compose up -d
 
+# What gets built: two images sharing one tag (HARNESS_IMAGE_TAG, default
+# is VERSION). The sidecar is a second container, not a process in harness:
+#   ai-harness:<tag>              — OpenChamber + OpenCode + pii-plugin + panels
+#   ai-harness-pii-analyzer:<tag> — Presidio detection sidecar (internal-only)
+# Build a test pair without touching the default tag:
+HARNESS_IMAGE_TAG=test docker compose build
+docker images | grep 'ai-harness.*test'
+
 # Wipe the harness entirely (keeps ./workspace)
 docker compose down
 rm -rf data/home
@@ -320,6 +339,53 @@ live verify owed on a Docker host.
 | Git says "dubious ownership" in the workspace | The image sets `safe.directory = *` in `~/.gitconfig`; if you replaced it, add that entry. |
 | `git commit` fails: "Please tell me who you are" | Set `GIT_USER_NAME`/`GIT_USER_EMAIL` in `.env`, or run `git config --global user.name/user.email` in the container. |
 
+## Production deployment
+
+Development (`docker compose up -d --build` in this checkout) mounts live
+extension and plugin sources. Production must not: the images carry them, and
+the deployment folder carries only two files.
+
+**1. Build both images on a build host** (this checkout, committed tree):
+
+```bash
+./scripts/build-images.sh 0.0.1                  # tags from VERSION by default
+./scripts/build-images.sh 0.0.1 --no-cache         # cold rebuild
+REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
+  --platforms linux/amd64,linux/arm64 --push      # multi-arch, pushed
+```
+
+Build args (tool pins, preset, small model) come from the environment or
+`.env`, same as Compose: `OPENCODE_VERSION`, `OPENCHAMBER_VERSION`,
+`OMO_SLIM_VERSION`, `OMO_SLIM_PRESET`, `BUN_VERSION`, `HARNESS_SMALL_MODEL`,
+`HARNESS_SMALL_MODEL_VARIANT`, `PRESIDIO_REF`.
+
+**2. Move the images to the target host** — pull from the registry, or copy
+them offline:
+
+```bash
+docker save ai-harness:0.0.1 ai-harness-pii-analyzer:0.0.1 | gzip > harness-0.0.1.tar.gz
+# on the target: gunzip -c harness-0.0.1.tar.gz | docker load
+```
+
+**3. Deploy with `deploy/`** — `docker-compose.yml` + `.env`, no repository,
+no build context:
+
+```bash
+mkdir -p /opt/ai-harness && cd /opt/ai-harness
+# copy deploy/docker-compose.yml and deploy/.env.example → .env
+chmod 600 .env
+docker compose up -d && docker compose ps
+```
+
+`.env` needs `OPENCHAMBER_UI_PASSWORD`, `HARNESS_PII_TOKEN_KEY`,
+`HARNESS_PII_RESTORE_SECRET`, the two image references
+(`HARNESS_IMAGE` / `HARNESS_PII_IMAGE`), and absolute state paths. Upgrades
+are `docker compose pull && docker compose up -d` with new versioned
+references; state, secrets and the PII vault survive.
+
+Full details, health checks, rollback and troubleshooting:
+[`deploy/README.md`](deploy/README.md).
+
 ## Releases
 
 The stack version lives in `VERSION` and is baked into the image as the
@@ -347,15 +413,24 @@ mid-session.
 ```
 .
 ├── Dockerfile                  # node 24 + opencode + openchamber + oh-my-opencode-slim
-├── docker-compose.yml          # single service, bind mounts, password requirement
+├── docker-compose.yml          # dev stack: two services (harness + pii-analyzer), live source mounts
 ├── docker-compose.verify.yml   # isolated acceptance-test overlay (no ports, scratch state)
 ├── .env.example                # ports, paths, UID/GID, pinned versions
+├── deploy/                     # PRODUCTION deployment: image-only compose + .env schema + guide
+├── docker/pii-analyzer.Dockerfile  # Presidio sidecar image (pinned source + lg NER)
+├── docker/pii-recognizers.yaml     # sidecar recognizer registry (patterns + internal IDs)
 ├── scripts/docker-entrypoint.sh
 ├── scripts/verify-stack.sh     # acceptance gate (isolated by default, --live for primary)
+├── scripts/build-images.sh     # build/push both production images (versioned tags, multi-arch)
 ├── scripts/release.sh          # cut a release: bump pins, build, verify, commit, tag
 ├── seed/project-preset.json    # default-go preset merged into the image seed
+├── seed/pii-plugin/            # harness-pii plugin: context-only redaction, vault, /restore
 ├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
+├── extensions/pii-restore/     # token restore-view rail panel
 ├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)
 ├── data/home/                  # created on first run (gitignored)
 └── workspace/                  # default work directory (gitignored)
 ```
+
+Production hosts need only `deploy/docker-compose.yml` and `deploy/.env`; see
+[Production deployment](#production-deployment).

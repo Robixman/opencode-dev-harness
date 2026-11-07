@@ -1,0 +1,99 @@
+name: ${HARNESS_PROJECT_NAME:-ai-harness}
+
+# Production deployment — no build context, no repository files.
+# Images must exist locally or in a registry (see ./README.md).
+# All harness content (plugin, panels, seed config) is baked into the image.
+
+services:
+  harness:
+    image: ${HARNESS_IMAGE:-ai-harness:0.0.1}
+    container_name: ${HARNESS_CONTAINER_NAME:-ai-harness}
+    init: true
+    ports:
+      - "${HARNESS_PORT:-3000}:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OPENCHAMBER_UI_PASSWORD: ${OPENCHAMBER_UI_PASSWORD:?Set OPENCHAMBER_UI_PASSWORD in .env}
+      OPENCHAMBER_HOST: 0.0.0.0
+      OPENCHAMBER_DATA_DIR: /home/harness/.config/openchamber
+      OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: "true"
+      OPENCODE_ENABLE_EXA: "1"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      GIT_USER_NAME: ${GIT_USER_NAME:-}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
+      HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
+      HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+      HARNESS_PII_MODE: ${HARNESS_PII_MODE:-enforce}
+      HARNESS_PII_TOKEN_KEY: ${HARNESS_PII_TOKEN_KEY:-}
+      HARNESS_PII_RESTORE_SECRET: ${HARNESS_PII_RESTORE_SECRET:-}
+      HARNESS_PII_RESTORE_PORT: ${HARNESS_PII_RESTORE_PORT:-7331}
+      HARNESS_PII_ANALYZER_URL: ${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}
+      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,ORGANIZATION,EMP,OP,SKU,ORDER,BIN}
+      HARNESS_PII_TIMEOUT_MS: ${HARNESS_PII_TIMEOUT_MS:-8000}
+      HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
+      HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
+      TZ: ${TZ:-UTC}
+      HARNESS_WORKSPACE_DIR: /workspace
+      OPENCHAMBER_LAN_URL: ${OPENCHAMBER_LAN_URL:-}
+    volumes:
+      # Only state and work directories; nothing from a repository checkout.
+      - ${HARNESS_DATA_DIR:-./data/home}:/home/harness
+      - ${HARNESS_WORKSPACE:-./workspace}:/workspace
+    working_dir: /workspace
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    stop_grace_period: 20s
+    # PII detection fails closed in enforce mode, so the sidecar must start
+    # first; a slow analyzer is tolerated because the plugin aborts the call
+    # rather than sending raw text.
+    depends_on:
+      pii-analyzer:
+        condition: service_started
+
+  pii-analyzer:
+    image: ${HARNESS_PII_IMAGE:-ai-harness-pii-analyzer:0.0.1}
+    container_name: ${HARNESS_PII_CONTAINER_NAME:-ai-harness-pii-analyzer}
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Never publish: the analyzer is reachable only from the harness container.
+    expose:
+      - "3000"
+    environment:
+      PORT: "3000"
+      WORKERS: "1"
+      LOG_LEVEL: ${PII_ANALYZER_LOG_LEVEL:-WARNING}
+      NLP_CONF_FILE: /app/presidio_analyzer/conf/harness_nlp.yaml
+      RECOGNIZER_REGISTRY_CONF_FILE: /app/presidio_analyzer/conf/harness_recognizers.yaml
+      ANALYZER_CONF_FILE: /app/presidio_analyzer/conf/default_analyzer.yaml
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:3000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    mem_limit: 2g
+    mem_reservation: 512m
+    pids_limit: 256
+    restart: unless-stopped
+    stop_grace_period: 10s

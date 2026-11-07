@@ -7,6 +7,9 @@ README.md
 codemap.md
 scripts/codemap.md
 .slim/
+# Production deployment bundle is docs + an image-only compose file; the build
+# does not need it (the Dockerfile copies seed/ and extensions/ explicitly).
+deploy/
 # The agent workspace (.opencode/skills are dev-only for this repo) must not
 # enter the build context. The seed preset is image content and lives in
 # seed/, which stays in the context.

@@ -41,7 +41,9 @@ Packaging and operations repository for a single-container AI coding harness. It
 | Directory | Responsibility | Link |
 |-----------|----------------|------|
 | `./` (root) | Image definition, Compose service contract, environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
-| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, extension install + reload watch), acceptance gate (isolated by default), and release cutting | [View Map](scripts/codemap.md) |
+| `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, PII registration, extension install + reload watch), acceptance gate (isolated by default), production image builder, and release cutting | [View Map](scripts/codemap.md) |
+| `deploy/` | Production deployment bundle: image-only Compose file (harness + pii-analyzer), `.env` schema, and deployment guide — no build context, no repository files | [Guide](deploy/README.md) |
+| `docker/` | Presidio sidecar image definition and recognizer registry YAML (patterns + internal IDs, `en_core_web_lg` NER) | no sub-map |
 | `seed/` | Image seed inputs: `default-go` orchestration preset + `pii-plugin` no-build redaction plugin (baked to `/opt/harness/pii-plugin`, live-mounted) | no sub-map (preset + plugin READMEs) |
 | `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel + `pii-restore` restore-view panel (lookup-only `/restore` client) | [View Map](extensions/codemap.md) |
 | `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
@@ -52,10 +54,10 @@ Packaging and operations repository for a single-container AI coding harness. It
 |---|---|
 | `VERSION` | Stack version (single source of truth; baked into the image, checked by `verify-stack.sh`). |
 | `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
-| `docker-compose.yml` | Single `harness` service: build args, mandatory UI password, bind mounts, `host.docker.internal`, `/health` healthcheck, `init`/restart policy. |
+| `docker-compose.yml` | Dev stack: `harness` + `pii-analyzer` services with build contexts, live source mounts, mandatory UI password, `host.docker.internal`, healthchecks. |
 | `docker-compose.verify.yml` | Isolated-test overlay for `verify-stack.sh`: separate container name, no published ports (`!override`), scratch mounts. |
 | `.env.example` | Documented schema for port, bind paths, UID/GID, image tag, pins, preset, small model, git identity, optional LAN URL. |
-| `README.md` | Operator guide: quick start, first-run provider auth, persistence table, GitHub HTTPS auto-bind, operations, security, troubleshooting. |
+| `README.md` | Operator guide: quick start, first-run provider auth, persistence table, GitHub HTTPS auto-bind, operations, production deployment (two images, build, deploy bundle), security, troubleshooting. |
 | `.gitignore` | Excludes secrets and state from version control: `.env`, `data/`, `workspace/`, `.slim/`. |
 | `.dockerignore` | Keeps git metadata, secrets, state, docs, codemaps, and `.opencode/` out of the build context; `seed/` stays in. |
 | `AGENTS.md` | Agent onboarding pointer: read this codemap before working, then the relevant folder map. |
