@@ -2,7 +2,9 @@
 
 Committed corpus for the **Presidio PII redaction — model-bound context only,
 raw UI** gate. Everything here is fake: names, cards, IBANs, IPs, secrets and
-inventory IDs. Email domains use the reserved `.example` TLD. Never replace a
+inventory IDs. Email domains use the reserved `example.com` domain — a bare
+`.example` TLD is invisible to Presidio (its email validator rejects unknown
+suffixes via tldextract), so fixtures must keep a real suffix. Never replace a
 value with production data.
 
 - `cases.json` — labeled cases. `tier=pattern` covers the deterministic

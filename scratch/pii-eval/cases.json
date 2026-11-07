@@ -1,7 +1,7 @@
 {
   "fixture_version": "pii-eval-2026-11-07",
   "synthetic_only": true,
-  "description": "Synthetic-only labels for the Presidio PII redaction gate. pattern = deterministic recognizers (email/phone/card/IBAN/public IP/secret/internal IDs); ner = PERSON/ORG names expected from the sidecar. Negatives must produce zero detections. Tokens are TYPE_<12 hex>; identifiers use reserved .example domains and fake values only.",
+  "description": "Synthetic-only labels for the Presidio PII redaction gate. pattern = deterministic recognizers (email/phone/card/IBAN/public IP/secret/internal IDs); ner = PERSON/ORG names expected from the sidecar. Negatives must produce zero detections. Tokens are TYPE_<12 hex>; identifiers use reserved example.com domains and fake values only.",
   "thresholds": {
     "pattern_precision": 0.95,
     "pattern_recall": 0.9,
@@ -22,7 +22,7 @@
     {
       "id": "pattern-contact-row",
       "category": "pattern",
-      "text": "2026-11-04T06:12:00Z site=SITE-WRO-01 tenant=TENANT-ACME emp=EMP-0042 op=op_17 sku=SKU-12345 bin=L-07 delta=-3 by=Jana Kowalska email: jana.kowalska@acme-logistics.example phone=+48 601 234 567",
+      "text": "2026-11-04T06:12:00Z site=SITE-WRO-01 tenant=TENANT-ACME emp=EMP-0042 op=op_17 sku=SKU-12345 bin=L-07 delta=-3 by=Jana Kowalska email: jana.kowalska@acme-logistics.example.com phone=+48 601 234 567",
       "expected": [
         {"type": "SITE", "value": "SITE-WRO-01", "tier": "pattern"},
         {"type": "TENANT", "value": "TENANT-ACME", "tier": "pattern"},
@@ -30,7 +30,7 @@
         {"type": "EMPLOYEE_ID", "value": "op_17", "tier": "pattern"},
         {"type": "SKU", "value": "SKU-12345", "tier": "pattern"},
         {"type": "BIN", "value": "L-07", "tier": "pattern"},
-        {"type": "EMAIL", "value": "jana.kowalska@acme-logistics.example", "tier": "pattern"},
+        {"type": "EMAIL", "value": "jana.kowalska@acme-logistics.example.com", "tier": "pattern"},
         {"type": "PHONE", "value": "+48 601 234 567", "tier": "pattern"},
         {"type": "PERSON", "value": "Jana Kowalska", "tier": "ner"}
       ]
@@ -58,10 +58,10 @@
     {
       "id": "pattern-de-contact",
       "category": "pattern",
-      "text": "Hans Mueller phone=+49 151 2345 6789 email hans.mueller@nordic-freight.example",
+      "text": "Hans Mueller phone=+49 151 2345 6789 email hans.mueller@nordic-freight.example.com",
       "expected": [
         {"type": "PHONE", "value": "+49 151 2345 6789", "tier": "pattern"},
-        {"type": "EMAIL", "value": "hans.mueller@nordic-freight.example", "tier": "pattern"},
+        {"type": "EMAIL", "value": "hans.mueller@nordic-freight.example.com", "tier": "pattern"},
         {"type": "PERSON", "value": "Hans Mueller", "tier": "ner"}
       ]
     },
