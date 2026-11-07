@@ -38,7 +38,11 @@
  *   1  fixture/config/threshold/mode failure
  *
  * No network is required. The optional --analyzer-url block is the only code
- * that talks to the sidecar; without it those checks print SKIP.
+ * that talks to the sidecar; without it those checks print SKIP. When a
+ * sidecar answers, the block is required (not advisory): it replays the
+ * production request contract using the plugin's own analyze() client and
+ * ad-hoc builder, including ad_hoc_recognizers, so a request shape that
+ * real sessions send can never again pass the gate untested.
  */
 
 import { readFile, stat } from 'node:fs/promises'
@@ -702,7 +706,7 @@ async function sidecarAnalyze(url, text, entities) {
   return response.json()
 }
 
-async function liveSidecarChecks(url, meta, requireAnalyzer) {
+async function liveSidecarChecks(url, meta, requireAnalyzer, pluginDir) {
   console.log('')
   console.log('SIDECAR (live, optional)')
   let health
@@ -743,6 +747,46 @@ async function liveSidecarChecks(url, meta, requireAnalyzer) {
     fail('sidecar did not return a PERSON/ORGANIZATION span; NER tier is not wired')
   }
   console.log(`  analyzer types observed: ${[...types].sort().join(', ')}`)
+
+  // Contract replay (required): the request above exercises the server
+  // registry path, but production traffic carries ad_hoc_recognizers built by
+  // the plugin — a whole request surface the probe never touched, which once
+  // hid a shape bug that 400'd every real session. Replay the production
+  // contract byte-for-byte using the plugin's own client and ad-hoc builder,
+  // and assert an entity only the ad-hoc path can produce: SITE and TENANT
+  // exist solely in the embedded engine, so a SITE span proves the ad-hoc
+  // recognizers compiled and ran inside the sidecar.
+  try {
+    // The plugin modules live next to the detector the offline tier scored
+    // (in-container that is /opt/harness/pii-plugin, on the host it is
+    // seed/pii-plugin) — never REPO_ROOT-joined, which is wrong when the
+    // eval runs from a copied fixture dir.
+    const pluginDir =
+      pluginDir || path.join(REPO_ROOT, 'seed', 'pii-plugin')
+    const clientUrl = pathToFileURL(join(pluginDir, 'analyze-client.ts')).href
+    const patternsUrl = pathToFileURL(join(pluginDir, 'patterns.ts')).href
+    const pluginClient = await import(clientUrl)
+    const pluginPatterns = await import(patternsUrl)
+    if (typeof pluginClient.analyze !== 'function') fail('plugin analyze() not importable for contract replay')
+    const synced = await pluginPatterns.loadPatternEngine({ url, timeoutMs: 3000 })
+    const engine = synced?.engine ?? pluginPatterns.fallbackEngine()
+    const replayed = await pluginClient.analyze(patternCase.text, {
+      url,
+      entities: ['EMAIL_ADDRESS', 'SITE', 'TENANT', 'EMP'],
+      adHocRecognizers: pluginPatterns.adHocRecognizers(engine),
+      timeoutMs: 10000,
+    })
+    const replayedTypes = new Set(
+      normalizeExternal(replayed, patternCase.text).map((span) => span.type)
+    )
+    if (!replayedTypes.has('EMAIL')) fail('contract replay: no EMAIL span (registry path broken)')
+    if (!replayedTypes.has('SITE') && !replayedTypes.has('TENANT')) {
+      fail('contract replay: no SITE/TENANT span (ad-hoc path did not run)')
+    }
+    console.log(`  contract replay types observed: ${[...replayedTypes].sort().join(', ')}`)
+  } catch (error) {
+    fail(`contract replay failed: ${error.message}`)
+  }
 
   // Stopping the daemon is an operator/docker action, not something an eval
   // script should do. The same failure is asserted deterministically offline.
@@ -949,7 +993,11 @@ async function main() {
   }
 
   if (analyzerUrl) {
-    await liveSidecarChecks(analyzerUrl, meta, requireAnalyzer)
+    const pluginDir =
+      external?.status === 'ok' && external?.path
+        ? path.dirname(external.path)
+        : path.join(REPO_ROOT, 'seed', 'pii-plugin')
+    await liveSidecarChecks(analyzerUrl, meta, requireAnalyzer, pluginDir)
   } else {
     console.log('')
     console.log('SIDECAR (live, optional)')
