@@ -17,9 +17,13 @@ import { analyze, fetchRecognizers } from "./analyze-client.ts"
 import { AuditLog } from "./audit.ts"
 import { rewriteBody } from "./body-rewrite.ts"
 import { LruCache, SessionSkip, cacheKey, hashText } from "./cache.ts"
+import { deriveRestoreSecret, writeRestoreSecretFile } from "./config.ts"
+import { restoreHttpResponse } from "./http-restore.ts"
+import { log, logPath } from "./log.ts"
 import { adHocRecognizers, fallbackEngine, loadPatternEngine, scan } from "./patterns.ts"
 import { redactText } from "./redact.ts"
-import { startRestoreServer } from "./restore-server.ts"
+import { RetokenizeIndex, restoreToolInput, restoreTokens, seedRetokenizeIndex } from "./restore-text.ts"
+import { startRestoreServer, startRestoreServerWithRetry } from "./restore-server.ts"
 import { runPrimarySeam } from "./seams.ts"
 import {
   applyRedactions,
@@ -27,9 +31,10 @@ import {
   extractTokens,
   isAllowlistedIp,
   isPlaceholder,
+  isProtectedPlaceholder,
   normaliseValue,
 } from "./tokenize.ts"
-import { VaultStore } from "./vault.ts"
+import { getVaultStore, VaultStore } from "./vault.ts"
 
 let checks = 0
 function check(name, fn) {
@@ -74,6 +79,10 @@ function redactSynthetic(text = SYNTHETIC) {
 
 async function main() {
   const tempRoot = mkdtempSync(join(tmpdir(), "harness-pii-selftest-"))
+  // Must be set before the first log() call in the process: log.ts caches the
+  // resolved path lazily on first use.
+  const diagnosticsPath = join(tempRoot, "diagnostics", "pii.log")
+  process.env.HARNESS_PII_LOG = diagnosticsPath
 
   await check("token format is TYPE_ + 12 hex and deterministic", () => {
     const first = tokenService.tokenFor("EMAIL_ADDRESS", "Jana.Kowalska@ACME-Logistics.example")
@@ -87,6 +96,9 @@ async function main() {
   })
 
   await check("already-tokenised placeholders pass through", () => {
+    // Shape-only check: production wires vault membership through
+    // isKnownToken, so a hex-shaped value passes through only when the vault
+    // knows it. Without a predicate the legacy conservative behavior applies.
     for (const value of [
       "EMAIL_001",
       "EMP_042",
@@ -99,6 +111,62 @@ async function main() {
       assert.equal(tokenService.tokenFor("EMAIL", value), value)
     }
     assert.equal(isPlaceholder("not a token"), false)
+  })
+
+  await check("token-shaped internal IDs are redacted when not vault-known and stable when known", () => {
+    const known = new Set()
+    const scoped = createTokenService({
+      key,
+      scope: "global",
+      isKnownToken: (value) => known.has(value),
+    })
+    const emp = "EMP_8FC6ED035FD3"
+    const phone = "PHONE_5120390B10B1"
+    const text = `employee ${emp} phone ${phone}`
+    const spans = [
+      { start: text.indexOf(emp), end: text.indexOf(emp) + emp.length, type: "EMPLOYEE_ID", score: 0.9 },
+      { start: text.indexOf(phone), end: text.indexOf(phone) + phone.length, type: "PHONE", score: 0.9 },
+    ]
+    const first = applyRedactions(text, spans, scoped)
+    assert.notEqual(first.text, text)
+    const empToken = first.decisions.find((decision) => decision.entity_type === "EMPLOYEE_ID").token
+    const phoneToken = first.decisions.find((decision) => decision.entity_type === "PHONE").token
+    assert.match(empToken, /^EMP_[0-9A-F]{12}$/)
+    assert.match(phoneToken, /^PHONE_[0-9A-F]{12}$/)
+    assert.notEqual(empToken, emp)
+    assert.notEqual(phoneToken, phone)
+    assert.equal(first.text.includes(emp), false)
+    assert.equal(first.text.includes(phone), false)
+    // A hex-shaped value without vault membership is not a protected placeholder.
+    assert.equal(isProtectedPlaceholder(emp, (value) => known.has(value)), false)
+    assert.equal(isProtectedPlaceholder("EMP_042", () => false), true, "sequence tokens stay protected")
+    assert.equal(isProtectedPlaceholder("[IP_BLOCKED]", () => false), true, "markers stay protected")
+
+    known.add(empToken)
+    known.add(phoneToken)
+    const again = applyRedactions(
+      first.text,
+      [
+        {
+          start: first.text.indexOf(empToken),
+          end: first.text.indexOf(empToken) + empToken.length,
+          type: "EMPLOYEE_ID",
+          score: 0.9,
+        },
+        {
+          start: first.text.indexOf(phoneToken),
+          end: first.text.indexOf(phoneToken) + phoneToken.length,
+          type: "PHONE",
+          score: 0.9,
+        },
+      ],
+      scoped,
+    )
+    assert.equal(again.text, first.text, "vault-known tokens re-redact byte-identically")
+    assert.equal(
+      again.decisions.filter((decision) => decision.decision === "tokenize").length,
+      0,
+    )
   })
 
   await check("IP allowlist keeps loopback/private and blocks public", () => {
@@ -212,6 +280,22 @@ async function main() {
     assert.equal(spans.some((span) => span.type === "SKU"), true)
     const adHoc = adHocRecognizers(engine)
     assert.equal(adHoc.some((item) => item.supported_entity === "EMPLOYEE_ID"), true)
+    // A successful sidecar /recognizers sync must not drop the entities the
+    // harness defines itself: the synced engine only carries registry patterns,
+    // so the ad-hoc set has to keep supplying SITE/TENANT/SECRET as well.
+    const syncedOnly = {
+      patterns: engine.patterns.filter(
+        (pattern) => !["SITE", "TENANT", "SECRET"].includes(pattern.entity)
+      ),
+    }
+    const adHocSynced = adHocRecognizers(syncedOnly)
+    for (const entity of ["SITE", "TENANT", "SECRET"]) {
+      assert.equal(
+        adHocSynced.some((item) => item.supported_entity === entity),
+        true,
+        `ad-hoc set lost ${entity} after a sidecar sync`
+      )
+    }
     assert.equal(adHoc.every((item) => Array.isArray(item.patterns) && item.patterns.length > 0), true)
     // The sidecar builds these with PatternRecognizer(**dict) and answers HTTP
     // 400 on any unexpected key (this once broke every real session while the
@@ -262,6 +346,320 @@ async function main() {
     assert.equal(afterRotation.lookup("EMAIL_ABCDEF123456"), "person@example.com")
     assert.equal(afterRotation.lookup("PHONE_ABCDEF123456"), "+1 555 123 4567")
     assert.equal(statSync(join(dir, "vault-keys", `${oldKeyId}.key`)).mode & 0o777, 0o600)
+  })
+
+  await check("vault lookup/has see appends from a second instance after a file refresh", () => {
+    const dir = join(tempRoot, "vault-refresh")
+    const first = new VaultStore(dir)
+    const second = new VaultStore(dir)
+    first.append("EMP_ABCDEF123456", "employee")
+    // Exercises the file-signature backstop, not the module singleton.
+    assert.equal(second.lookup("EMP_ABCDEF123456"), "employee")
+    assert.equal(second.has("EMP_ABCDEF123456"), true)
+    const sharedA = getVaultStore(dir, {})
+    const sharedB = getVaultStore(dir, {})
+    assert.equal(sharedA, sharedB, "getVaultStore returns the same instance for one key")
+    assert.equal(getVaultStore(dir, {}), sharedA)
+  })
+
+  await check("restore turns vault tokens back, repairs duplicated labels and escapes JSON", () => {
+    const dir = join(tempRoot, "restore-text")
+    const vault = new VaultStore(dir)
+    const rawEmail = "abc@dce.it"
+    const rawName = 'Jana "J" Kowalska'
+    const email = tokenService.tokenFor("EMAIL", rawEmail)
+    const name = tokenService.tokenFor("PERSON", rawName)
+    vault.append(email, rawEmail)
+    vault.append(name, rawName)
+    assert.equal(restoreTokens(`mail ${email}`, vault).text, `mail ${rawEmail}`)
+    // Production repro: the model duplicated the label prefix (same hex tail).
+    assert.equal(restoreTokens(`EMAIL${email}`, vault).text, rawEmail)
+    assert.equal(restoreTokens("EMP_8FC6ED035FD3", vault).text, "EMP_8FC6ED035FD3")
+    assert.equal(restoreTokens(`{"to":"${email}"}`, vault, { jsonEscape: true }).text, `{"to":"${rawEmail}"}`)
+    assert.equal(
+      restoreTokens(`{"name":"${name}"}`, vault, { jsonEscape: true }).text,
+      `{"name":"${JSON.stringify(rawName).slice(1, -1)}"}`,
+    )
+    // Unknown token-shaped strings without a known suffix are left as-is.
+    assert.equal(restoreTokens("SITE_ABCDEF123456", vault).text, "SITE_ABCDEF123456")
+  })
+
+  await check("streaming SSE restore survives split tokens, held tails and CRLF/UTF-8 splits", async () => {
+    const dir = join(tempRoot, "restore-sse")
+    const vault = new VaultStore(dir)
+    const rawEmail = "abc@dce.it"
+    const rawPhone = "+36405346455"
+    const email = tokenService.tokenFor("EMAIL", rawEmail)
+    const phone = tokenService.tokenFor("PHONE", rawPhone)
+    vault.append(email, rawEmail)
+    vault.append(phone, rawPhone)
+    const events = []
+    const add = (piece) =>
+      events.push(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] })}\r\n\r\n`,
+      )
+    add(`Hi ${email.slice(0, 4)}`)
+    add(email.slice(4, 11))
+    add(email.slice(11))
+    add(` and ${phone}`)
+    events.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\r\n\r\n`)
+    events.push("data: [DONE]\r\n\r\n")
+    const bytes = new TextEncoder().encode(events.join(""))
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let index = 0; index < bytes.length; index += 3) {
+          controller.enqueue(bytes.slice(index, index + 3))
+        }
+        controller.close()
+      },
+    })
+    const event = {
+      response: new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8" } }),
+    }
+    restoreHttpResponse(event, { vault, retokenizeIndex: new RetokenizeIndex() })
+    const output = await event.response.text()
+    const text = output
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+      .map((line) => JSON.parse(line.slice(6)))
+      .map((item) => item.choices?.[0]?.delta?.content ?? "")
+      .join("")
+    assert.equal(text, `Hi ${rawEmail} and ${rawPhone}`)
+    assert.equal(output.includes(email), false)
+    assert.equal(output.includes(phone), false)
+  })
+
+  await check("SSE flush precedes lifecycle-closing events (Anthropic stop, Responses done)", async () => {
+    const dir = join(tempRoot, "restore-close")
+    const vault = new VaultStore(dir)
+    const rawEmail = "abc@dce.it"
+    const email = tokenService.tokenFor("EMAIL", rawEmail)
+    vault.append(email, rawEmail)
+
+    // Anthropic: the last delta ends with a token that is held; the flush must
+    // be emitted before content_block_stop or the parser drops it.
+    const anthropic = [
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `mail ${email}` } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join("")
+    const anthropicEvent = {
+      response: new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(anthropic))
+          controller.close()
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    }
+    restoreHttpResponse(anthropicEvent, { vault, retokenizeIndex: new RetokenizeIndex() })
+    const anthropicOut = await anthropicEvent.response.text()
+    const stopIndex = anthropicOut.indexOf("content_block_stop")
+    const rawIndex = anthropicOut.indexOf(rawEmail)
+    assert.ok(rawIndex !== -1, anthropicOut)
+    assert.ok(rawIndex < stopIndex, "flush must precede content_block_stop")
+
+    // Responses: a held tool-arg tail must be flushed before output_item.done.
+    const responses = [
+      `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: `{"to":"${email}` })}\n\n`,
+      `data: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: "fc_1", type: "function_call", arguments: `{"to":"${email}"}` } })}\n\n`,
+    ].join("")
+    const responsesEvent = {
+      response: new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(responses))
+          controller.close()
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    }
+    restoreHttpResponse(responsesEvent, { vault, retokenizeIndex: new RetokenizeIndex() })
+    const responsesOut = await responsesEvent.response.text()
+    const responsesData = responsesOut
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)))
+    const done = responsesData.find((item) => item.type === "response.output_item.done")
+    assert.ok(done, responsesOut)
+    assert.deepEqual(JSON.parse(done.item.arguments), { to: rawEmail })
+    assert.equal(responsesOut.includes(email), false, "token must not remain")
+  })
+
+  await check("non-stream JSON restores tool-argument strings with inner JSON escaping", async () => {
+    const dir = join(tempRoot, "restore-json-args")
+    const vault = new VaultStore(dir)
+    const rawName = 'A"B Example'
+    const name = tokenService.tokenFor("PERSON", rawName)
+    vault.append(name, rawName)
+    const body = JSON.stringify({
+      choices: [{ message: { tool_calls: [{ function: { arguments: `{"name":"${name}"}` } }] } }],
+    })
+    const event = { response: new Response(body, { headers: { "content-type": "application/json" } }) }
+    restoreHttpResponse(event, { vault, retokenizeIndex: new RetokenizeIndex() })
+    const parsed = JSON.parse(await event.response.text())
+    const args = parsed.choices[0].message.tool_calls[0].function.arguments
+    assert.deepEqual(JSON.parse(args), { name: rawName })
+  })
+
+  await check("production repro: subagent prompt, child echo and final reply are restored to raw", async () => {
+    const dir = join(tempRoot, "restore-repro")
+    const vault = new VaultStore(dir)
+    const rawEmail = "abc@dce.it"
+    const rawPhone = "+36405346455"
+    const email = tokenService.tokenFor("EMAIL", rawEmail)
+    const phone = tokenService.tokenFor("PHONE", rawPhone)
+    vault.append(email, rawEmail)
+    vault.append(phone, rawPhone)
+
+    const transform = async (body) => {
+      const bytes = new TextEncoder().encode(body)
+      const stream = new ReadableStream({
+        start(controller) {
+          for (let index = 0; index < bytes.length; index += 5) {
+            controller.enqueue(bytes.slice(index, index + 5))
+          }
+          controller.close()
+        },
+      })
+      const event = {
+        response: new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+      }
+      restoreHttpResponse(event, { vault, retokenizeIndex: new RetokenizeIndex() })
+      return event.response.text()
+    }
+    const collect = (output, pick) =>
+      output
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+        .map((line) => JSON.parse(line.slice(6)))
+        .map(pick)
+        .join("")
+
+    // Parent dispatch prompt (tool arguments) was persisted as a token.
+    const task = `Do nothing else. Just reply with exactly this line, nothing more:\n\n${email} and ${phone}`
+    const args = JSON.stringify({ prompt: task })
+    const toolEvents = []
+    for (let index = 0; index < args.length; index += 4) {
+      toolEvents.push(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(index, index + 4) } }] }, finish_reason: null }] })}\n\n`,
+      )
+    }
+    toolEvents.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`, "data: [DONE]\n\n")
+    const toolOut = await transform(toolEvents.join(""))
+    assert.equal(
+      JSON.parse(collect(toolOut, (item) => item.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? "")).prompt,
+      task.replace(email, rawEmail).replace(phone, rawPhone),
+    )
+    assert.equal(toolOut.includes(email), false)
+
+    // Child echo: its transcript must be raw, not tokens.
+    const childText = `${email} and ${phone}`
+    const childOut = await transform(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: childText.slice(0, 6) }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: childText.slice(6) }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+        "data: [DONE]\n\n",
+    )
+    assert.equal(collect(childOut, (item) => item.choices?.[0]?.delta?.content ?? ""), `${rawEmail} and ${rawPhone}`)
+
+    // Parent final answer: the mock copy slip EMAILEMAIL_<hex> must be repaired.
+    const slipped = `EMAIL${email} and ${phone}`
+    const parentOut = await transform(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: slipped.slice(0, 8) }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: slipped.slice(8) }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+        "data: [DONE]\n\n",
+    )
+    assert.equal(collect(parentOut, (item) => item.choices?.[0]?.delta?.content ?? ""), `${rawEmail} and ${rawPhone}`)
+    assert.equal(parentOut.includes("EMAILEMAIL"), false)
+  })
+
+  await check("second chance re-tokenises a restored value before the provider body is sent", () => {
+    const dir = join(tempRoot, "restore-second-chance")
+    const vault = new VaultStore(dir)
+    const raw = "Una Restored"
+    const personToken = tokenService.tokenFor("PERSON", raw)
+    vault.append(personToken, raw)
+    const index = new RetokenizeIndex()
+    seedRetokenizeIndex(index, vault)
+    const body = JSON.stringify({
+      messages: [{ role: "user", content: `contact ${raw} please` }],
+      temperature: 0,
+    })
+    const result = rewriteBody(body, {
+      engine,
+      tokenService,
+      retokenize: (text) => index.apply(text),
+    })
+    assert.equal(result.retokenized, true)
+    assert.equal(result.body.includes(raw), false, "raw restored value must not reach the provider body")
+    assert.equal(JSON.parse(result.body).messages[0].content, `contact ${personToken} please`)
+  })
+
+  await check("tool input restore is copy-on-write and retokenises restored values on the next request", async () => {
+    const dir = join(tempRoot, "restore-tool")
+    const vault = new VaultStore(dir)
+    const raw = "Jane Q. Public"
+    const token = tokenService.tokenFor("PERSON", raw)
+    vault.append(token, raw)
+    const index = new RetokenizeIndex()
+    const input = { prompt: `ping ${token}`, nested: { oldString: `x ${token}` }, count: 2 }
+    const next = restoreToolInput(input, {
+      restore: (text) => restoreTokens(text, vault),
+      onRestore: (hit, value) => index.remember(hit, value),
+    })
+    assert.equal(next.prompt, `ping ${raw}`)
+    assert.equal(next.nested.oldString, `x ${raw}`)
+    assert.equal(input.prompt, `ping ${token}`, "restore must not mutate the model-authored object")
+    assert.equal(index.apply(`contact ${raw}`), `contact ${token}`)
+
+    // The primary seam re-tokenises a restored value before analysis so a
+    // pattern-only tool-call unit cannot send the raw name to the provider.
+    const audit = new AuditLog(join(dir, "audit.jsonl"), {
+      mode: "enforce",
+      policyVersion: "pii-v1:enforce",
+      tokenService,
+    })
+    const event = {
+      sessionID: "ses-restore-tool",
+      messages: [{ content: [{ type: "tool-call", input: { prompt: `send ${raw}` } }] }],
+    }
+    const runtime = {
+      config: {
+        mode: "enforce",
+        policyVersion: "pii-v1:enforce",
+        analyzeMaxChars: 50000,
+        timeoutMs: 1000,
+        analyzerUrl: "http://127.0.0.1:1",
+        entities: ["EMAIL_ADDRESS"],
+        ipAllowlist: [],
+      },
+      tokenService,
+      vault,
+      audit,
+      engine,
+      cache: new LruCache(10),
+      skip: new SessionSkip(),
+      retokenize: (text) => index.apply(text),
+    }
+    await runPrimarySeam(event, runtime)
+    assert.equal(event.messages[0].content[0].input.prompt, `send ${token}`)
+  })
+
+  await check("restore index seeds NER values from the vault so a restart still re-tokenises them", () => {
+    const dir = join(tempRoot, "restore-seed")
+    const vault = new VaultStore(dir)
+    const rawName = "Orlaith Ni Bhraonain"
+    const nameToken = tokenService.tokenFor("PERSON", rawName)
+    const emailToken = tokenService.tokenFor("EMAIL", "seed@example.com")
+    vault.append(nameToken, rawName)
+    vault.append(emailToken, "seed@example.com")
+    // A fresh process has no restore history; only the vault is available.
+    const index = new RetokenizeIndex()
+    const seeded = seedRetokenizeIndex(index, vault)
+    assert.equal(seeded, 1, "only NER-covered values are seeded")
+    assert.equal(index.apply(`hello ${rawName}`), `hello ${nameToken}`)
+    // Pattern-covered entities are intentionally re-minted by the pattern engine.
+    assert.equal(index.apply("seed@example.com"), "seed@example.com")
+    assert.equal(vault.tokens?.().length >= 2, true)
   })
 
   await check("audit records keyed value_hmac, includes mode in policy_version, never raw", () => {
@@ -356,6 +754,51 @@ async function main() {
     } finally {
       await handle.close()
     }
+  })
+
+  await check("restore server retries EADDRINUSE and rebinds when the port frees", async () => {
+    const dir = join(tempRoot, "restore-retry")
+    const vault = new VaultStore(dir)
+    // Find a concrete free port, then hold it so the retry loop sees EADDRINUSE.
+    const owner = await startRestoreServer({ vault, secret: "retry-secret", port: 0 })
+    const port = owner.port
+    let bound = null
+    let retryAttempts = 0
+    const loop = startRestoreServerWithRetry({
+      vault,
+      secret: "retry-secret",
+      port,
+      retryMs: 50,
+      onBound: (handle) => {
+        bound = handle
+      },
+      onRetry: () => {
+        retryAttempts += 1
+      },
+    })
+    let whenBoundSettled = false
+    const observer = loop.whenBound.then((value) => {
+      whenBoundSettled = true
+      return value
+    })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(whenBoundSettled, false, "must not bind while the port is held")
+    assert.equal(bound, null)
+    assert.equal(retryAttempts > 0, true, "EADDRINUSE must trigger retries")
+    await owner.close()
+    const rebound = await Promise.race([
+      observer,
+      new Promise((resolve, reject) => {
+        // Keep this timer referenced: production retry timers are unref'd, so
+        // without a live handle the process could drain before a retry fires.
+        setTimeout(() => reject(new Error("retry loop did not bind")), 3000)
+      }),
+    ])
+    assert.ok(rebound, "whenBound resolves with the server handle")
+    assert.equal(rebound.port, port)
+    assert.equal(bound, rebound)
+    await loop.stop()
+    assert.equal(rebound.server.listening, false, "stop() closes the owned server")
   })
 
   await check("mid-seam failure cannot create cache-served invisible tokens", async () => {
@@ -635,6 +1078,25 @@ async function main() {
     assert.equal(result.text.includes("https://x.example/a@b.c"), true)
     assert.equal(result.text.includes("[IP_BLOCKED]"), true)
     assert.equal(result.text.includes("10.0.0.1"), true)
+  })
+
+  await check("diagnostics log appends to HARNESS_PII_LOG", () => {
+    assert.equal(logPath({ HARNESS_PII_LOG: diagnosticsPath }), diagnosticsPath)
+    log("code=LOGTEST count=1")
+    const content = readFileSync(diagnosticsPath, "utf8")
+    assert.match(content, /^\d{4}-\d{2}-\d{2}T[^\s]+ code=LOGTEST count=1$/m)
+    // Diagnostics carry codes/counts only, never message text or raw values.
+    assert.equal(content.includes("employee@example.com"), false)
+    assert.equal(content.includes("EMP_8FC6ED035FD3"), false)
+  })
+
+  await check("restore secret file is written 0600 with the derived secret", () => {
+    const dir = join(tempRoot, "restore-secret")
+    const secret = deriveRestoreSecret(key)
+    const path = writeRestoreSecretFile(dir, secret)
+    assert.equal(path, join(dir, "restore.secret"))
+    assert.equal(statSync(path).mode & 0o777, 0o600)
+    assert.equal(readFileSync(path, "utf8").trim(), secret)
   })
 
   console.log(`\n${checks} checks passed (offline; live sidecar not exercised)`)

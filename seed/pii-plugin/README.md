@@ -15,13 +15,20 @@ OpenCode transcript (raw, persisted)
         ├─ session.http.request final body ──► in-plugin patterns only
         │        └─► same tokenizer/vault; tokenize, never abort
         │
+        ├─ session.http.response ──► streamed restore of vault-known tokens
+        │        └─► assistant text + tool-call deltas persisted raw
+        │
+        ├─ tool.execute.before ──► restore tokens in tool arguments
+        │        └─► subagents/edits/shell run on the real value
+        │
         ▼
 provider sees redacted content only
 ```
 
-`sessions.prompt`, `tool.execute.after` and `http.response` are deliberately not
-used: the first two run pre-persist (they would redact the UI transcript), and
-`http.response` buffers the provider stream.
+`sessions.prompt` and `tool.execute.after` are deliberately not used: they run
+pre-persist and would redact the UI transcript. `http.response` **is** used, but
+only to restore tokens in the opposite direction, with an incremental transform
+that never buffers the whole provider stream.
 
 ## Files
 
@@ -38,7 +45,10 @@ used: the first two run pre-persist (they would redact the UI transcript), and
 | `audit.ts` | append-only audit JSONL with keyed `value_hmac` and no raw values |
 | `cache.ts` | LRU analysis cache and per-session part-skip set |
 | `heartbeat.ts` | liveness beat file for the verify gate (best-effort, unref'd 60s timer) |
+| `log.ts` | stderr + file diagnostics sink (`<state>/pii.log`, never raw values) |
 | `restore-server.ts` | loopback `127.0.0.1:7331` `/restore` endpoint, shared-secret auth |
+| `restore-text.ts` | token→raw restore (exact + duplicated-label repair), streaming tail holder, raw→token reverse index |
+| `http-restore.ts` | `session.http.response` streaming SSE/JSON restore; per-event fail-open |
 | `config.ts` | environment schema, token-key loading, restore-secret derivation |
 | `self-test.ts` | offline synthetic acceptance test |
 
@@ -59,11 +69,11 @@ state under `HARNESS_PII_STATE_DIR`.
 
 ## Modes
 
-| Mode | Primary `session.context` | Second chance `http.request` |
-|---|---|---|
-| `enforce` (default) | redacts the request copy; sidecar unreachable/timeout aborts the provider call unless degradation is enabled | rewrites the body; never aborts |
-| `shadow` | analyses and audits only; **no replacement** | analyses and audits only; **no replacement** |
-| `off` | no hooks registered | no hooks registered |
+| Mode | Primary `session.context` | Second chance `http.request` | Restore seams |
+|---|---|---|---|
+| `enforce` (default) | redacts the request copy; sidecar unreachable/timeout aborts the provider call unless degradation is enabled | rewrites the body; never aborts | `http.response` + `tool.execute.before` restore vault-known tokens |
+| `shadow` | analyses and audits only; **no replacement** | analyses and audits only; **no replacement** | disabled (no tokens exist) |
+| `off` | no hooks registered | no hooks registered | disabled |
 
 `shadow` gates both seams, so there is no stealth-enforcement path. The mode is
 embedded in `policy_version` (`pii-v1:shadow`), so cache and audit entries from
@@ -72,6 +82,72 @@ different modes cannot be confused.
 Enforce degradation: set `HARNESS_PII_DEGRADE_SECOND_CHANCE=1` to fall back to
 the in-plugin pattern engine (no NER) when the sidecar is down. The default is
 fail-closed: a sidecar outage aborts the primary provider call.
+
+### Seam ordering in practice
+
+The documented model is primary-then-second-chance: `session.context` rewrites
+the request copy, then `session.http.request` sees the final serialized body.
+Audit timestamps over a long session show the opposite mix in the logs: the
+primary does almost all tokenising (≈97% of `context/primary` decisions are
+`tokenize`), while the second chance normally sees already-tokenised text and
+records `keep` (≈99.9% of its decisions). A sporadic `second_chance/tokenize`
+row can appear before the next primary cluster, so the host can fire
+`http.request` early on some steps.
+
+Both mutations still land in the outgoing body, and the known-token rule makes
+either pass a no-op on spans the other already tokenised. Audit order is
+therefore not a reliable seam-order signal; do not assume a fixed pre-pass.
+The primary-then-backup model remains the design intent.
+
+## Output restore (transcript stays raw)
+
+Tokenising only the provider copy is not enough on its own: when a model copies
+a token into its answer (for example the orchestrator's `subagent` prompt) that
+token would be persisted verbatim, shown in the UI, and executed by the tool.
+Two restore seams close that loop, both `enforce`-only:
+
+- **`session.http.response`** transforms the provider response as it streams,
+  before the host persists assistant text/tool-input deltas. A token split
+  across provider chunks is held back by its tail and restored when complete.
+  Only events that actually carry a token are re-serialised; a token-free body
+  is forwarded byte-identically. Tool-argument fields are JSON-escaped before
+  insertion. Each event fails open: an unexpected shape or parse error forwards
+  the original bytes and logs a code-only line, so a restore bug can never fail
+  the model call or trigger a provider retry.
+- **`tool.execute.before`** restores tokens in tool arguments before the tool
+  runs (copy-on-write, never mutating the model-authored object). This covers
+  subagent prompts, `edit.oldString` matching, shell commands and code-mode
+  calls. `webfetch`/`websearch` (configurable through
+  `HARNESS_PII_EGRESS_TOOLS`) are the exception: their arguments are
+  re-tokenised so a model-authored URL cannot exfiltrate a raw value.
+
+Restored values are remembered as `raw → token` in a bounded in-process index,
+seeded at boot from the vault (NER-covered prefixes), and the primary/second
+chance seams re-tokenise them before sending. That keeps the provider payload
+byte-stable (deterministic HMAC) and closes the gap where a tool-call argument
+is redacted with patterns only and would otherwise carry a restored PERSON/ORG
+name to the provider.
+
+Deployment note: restore travels over the HTTP transport. A provider that uses
+the experimental WebSocket transport is not covered by `http.response`;
+`tool.execute.before` still restores tool execution, but streamed assistant
+text on a WS transport can keep tokens. OpenCode v2.2.5 (the pinned version)
+uses HTTP SSE for the catalog providers, and while output restore is on the
+plugin forces every provider's `settings.transport` to `"http"`
+(`HARNESS_PII_HTTP_ONLY=1`, default). Set it to `0` to let providers keep their
+WebSocket transport and accept tokens in streamed assistant text. An explicit
+`transport: "websocket"` in a user's provider config still wins, because the
+config layer is applied after plugin transforms.
+
+OpenChamber's **Settings → Message stream transport** (Auto / WebSocket / SSE)
+is a different link: it only selects how OpenChamber delivers
+*already-published* OpenCode session events from its host to the browser
+(`/api/global/event` relay, `packages/ui/src/sync/event-pipeline.ts` in
+OpenChamber 2.6.1). Restore happens inside OpenCode before those events exist,
+so Auto, WebSocket and SSE all show the restored raw text. The uncovered
+transport is OpenCode's **provider** WebSocket transport (model
+`transport: websocket`), which this dropdown does not select and which
+`HARNESS_PII_HTTP_ONLY` disables for this stack.
 
 ## Environment
 
@@ -86,12 +162,16 @@ fail-closed: a sidecar outage aborts the primary provider call.
 | `HARNESS_PII_SCOPE` | `global` | scope mixed into every token HMAC |
 | `HARNESS_PII_POLICY_VERSION` | `pii-v1` | prefix of `policy_version` (mode is appended) |
 | `HARNESS_PII_STATE_DIR` | `~/.local/share/pii-plugin` | vault/audit/key directory |
+| `HARNESS_PII_LOG` | `<state>/pii.log` | diagnostics file (0600); never contains message text, tokens or raw values |
 | `HARNESS_PII_CACHE_SIZE` | `1500` | LRU entries |
 | `HARNESS_PII_ANALYZE_MAX_CHARS` | `50000` | larger strings use patterns only |
 | `HARNESS_PII_DEGRADE_SECOND_CHANCE` | off | pattern-only fallback on sidecar failure |
 | `HARNESS_PII_VAULT_KEY_FILE` | `<state>/vault.key` | current vault data-key file |
 | `HARNESS_PII_VAULT_ROTATE` | off | rotate the vault data key at startup |
 | `HARNESS_PII_RESTORE_ENABLED` | on | start the loopback restore server |
+| `HARNESS_PII_RESTORE_OUTPUT` | on | restore tokens in model output and tool inputs |
+| `HARNESS_PII_HTTP_ONLY` | on | force provider transport to HTTP so restore always applies |
+| `HARNESS_PII_EGRESS_TOOLS` | `webfetch,websearch` | tool ids that keep tokens in their arguments |
 | `HARNESS_PII_RESTORE_PORT` | `7331` | loopback restore port |
 | `HARNESS_PII_RESTORE_SECRET` | derived from token key | shared secret for `/restore` |
 
@@ -112,7 +192,7 @@ install/restart uses the same documented key.
     {
       "name": "harness_employee_id",
       "supported_entity": "EMPLOYEE_ID",
-      "supported_languages": ["en"],
+      "supported_language": "en",
       "patterns": [{ "name": "employee_id", "regex": "…", "score": 0.95 }]
     }
   ]
@@ -151,6 +231,15 @@ pattern families are active. If the sidecar is unreachable at boot, the full
 embedded recognizer copy is used; live `/analyze` calls still provide NER and
 sidecar-only recognizers.
 
+The ad-hoc set sent with every `/analyze` call is the synced engine **plus the
+embedded recognizers**: the sidecar registry cannot know entities the harness
+defines itself (`SITE`, `TENANT`, `SECRET`, `SHIFT`, …), so building the set
+from a successful sync alone would silently drop them from live traffic while
+offline runs still caught them. The plugin's own `adHocRecognizers()` enforces
+the union and de-duplicates by entity + pattern name; Presidio receives the
+singular `supported_language` key its `PatternRecognizer(**dict)` constructor
+requires (the plural key answers HTTP 400 for every ad-hoc-carrying call).
+
 ## Tokens
 
 ```text
@@ -164,8 +253,10 @@ e.g. EMAIL_9F3A21C4D5E6
 - Normalisation: emails lowercase; phones `+` plus digits (E.164 digits);
   names/locations/orgs casefolded; cards/IBAN spaces removed; IDs uppercase.
 - Already-tokenised values (`TYPE_<8-16 hex>`, `EMP_001`-style sequence tokens and
-  `[X_BLOCKED]` markers) pass through and are never re-minted. Re-redaction is
-  idempotent.
+  `[X_BLOCKED]` markers) pass through and are never re-minted. A hex-token shape
+  counts as already tokenised only when the vault knows it, so a real internal ID
+  such as `EMP_8FC6ED035FD3` is redacted instead of slipping through; sequence
+  tokens and markers are always protected. Re-redaction is idempotent.
 - URLs are protected: nothing inside an `http(s)://`, `ftp://`, `ws(s)://` or
   `mailto:` URL is tokenised. A secret embedded in a URL query is the exception:
   it is blocked, never tokenised.
@@ -236,7 +327,9 @@ happens before the matching audit append.
 - Per-session set of part hashes already analysed; cached redaction is reused and
   the same part is not audited again on every step.
 - Tool-call arguments use patterns only (no NER) to avoid mangling commands and
-  paths.
+  paths. Values restored by `http.response`/`tool.execute.before` are first put
+  back to their exact tokens through the vault-seeded reverse index, so a
+  restored PERSON/ORG name cannot slip through a patterns-only unit.
 
 ## Restore endpoint
 
@@ -262,6 +355,12 @@ no endpoint lists tokens. `GET /health` returns `{ "ok": true }`. The secret is
 `HARNESS_PII_RESTORE_SECRET` or a deterministic HMAC derived from the token key,
 so all plugin instances for the install agree without extra configuration.
 
+The effective secret is also materialised at `<state>/restore.secret` (mode
+0600, default `~/.local/share/pii-plugin/restore.secret`) for the `pii-restore`
+guest service. The guest extension reads it from that file because OpenChamber
+guest services inherit only an allowlisted env subset, so
+`HARNESS_PII_RESTORE_SECRET` may not be present in their environment.
+
 This resolves both primary and second-chance tokens because both mint through the
 same tokenizer and vault.
 
@@ -273,6 +372,8 @@ same tokenizer and vault.
   pattern-only redaction and records `degraded: true`.
 - Second chance never aborts: parse/read/vault/audit errors are logged without
   raw values and the request proceeds; when possible the body is still rewritten.
+- Output restore fails open per event: a malformed SSE event or JSON body is
+  forwarded unchanged, and `tool.execute.before` never rejects a tool call.
 - `shadow` never mutates a request and never writes the vault.
 - Redaction is applied only after every part analysed successfully, so a
   mid-analysis failure cannot leave a half-redacted request copy.
@@ -286,11 +387,15 @@ node self-test.ts
 ```
 
 `self-test.ts` covers: 12-hex deterministic tokens, normalisation, placeholder
-pass-through, IP allowlist, email/phone/person/public-IP/secret redaction,
-private-IP and URL retention, idempotent re-redaction, JSON body rewrite with key
-order, unparsable-body fallback, vault encryption/torn-tail/rotation/restore,
-audit redaction, cache/skip behaviour and the secret-protected loopback restore
-server.
+pass-through and the known-token rule for token-shaped IDs, IP allowlist,
+email/phone/person/public-IP/secret redaction, private-IP and URL retention,
+idempotent re-redaction, JSON body rewrite with key order, unparsable-body
+fallback, vault encryption/torn-tail/rotation/restore plus cross-instance
+refresh and the module singleton, audit redaction, cache/skip behaviour, the
+secret-protected loopback restore server with EADDRINUSE retry/rebind, the
+diagnostics file and the 0600 restore-secret file, token restore (exact,
+duplicated-label repair, JSON escaping), streaming SSE restore across split
+tokens/CRLF/UTF-8, tool-input restore, and the vault-seeded re-tokenise index.
 
 **Not verified here:** a live `pii-analyzer` sidecar, real spaCy NER quality,
 provider-cache behaviour and the OpenCode host hook wiring (the host `effect`
@@ -304,6 +409,21 @@ verification gate.
 - NER name recall is the weakest tier; the embedded fallback has no NER at all.
 - 48-bit tokens are pseudonyms: a collision is unlikely at install scale but
   theoretically possible. Tokens remain personal data.
-- JSON re-serialisation preserves ordinary key insertion order but normalises
-  whitespace and integer-like key order; providers keyed on exact bytes may see a
-  cache miss.
+- Output restore widens what a model-authored tool call can reach: a `shell`
+  command or `edit` can now operate on the restored value (that is the point),
+  and the raw value is persisted in the transcript, as it is for user-authored
+  text. `webfetch`/`websearch` are re-tokenised to keep the value off the
+  network; `shell` and code-mode egress are not sandboxed by this plugin.
+- The raw→token reverse index is per process and bounded (512 values, seeded
+  from the vault at boot). A very large vault can drop the oldest seeded values;
+  the analyzer/pattern engines remain the primary re-tokenisation path. Values
+  shorter than 4 or longer than 160 characters are not indexed.
+- Streaming restore covers HTTP SSE and JSON bodies. The experimental WebSocket
+  transport is not transformed (see "Output restore").
+- In the sporadic second-chance pre-pass, the reverse index matches the raw value
+  as it appears in the parsed transcript; a raw containing JSON/shell escapes may
+  not match its serialized form. The primary seam covers the parsed tool-call
+  form and remains the authoritative pass.
+- Response bodies are re-serialised only when a token was restored; that cannot
+  affect a *prompt* cache, which keys on the request bytes. The request path is
+  unchanged (deterministic tokens, same serialisation rules as before).

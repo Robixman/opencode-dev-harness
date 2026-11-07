@@ -48,7 +48,14 @@ function walkStringValues(value, visit, depth = 0) {
  */
 export function rewriteBody(body, options = {}) {
   if (typeof body !== "string" || body.length === 0) {
-    return { body: typeof body === "string" ? body : "", decisions: [], parsed: false }
+    return { body: typeof body === "string" ? body : "", decisions: [], parsed: false, retokenized: false }
+  }
+  let retokenized = false
+  const prepare = (text) => {
+    if (typeof options.retokenize !== "function") return text
+    const next = options.retokenize(text)
+    if (next !== text) retokenized = true
+    return next
   }
   try {
     let parsed = true
@@ -61,7 +68,7 @@ export function rewriteBody(body, options = {}) {
     if (parsed) {
       const decisions = []
       const walked = walkStringValues(value, (text) => {
-        const result = redactText(text, {
+        const result = redactText(prepare(text), {
           engine: options.engine,
           tokenService: options.tokenService,
           includePatterns: true,
@@ -76,12 +83,13 @@ export function rewriteBody(body, options = {}) {
         (decision) => decision.decision === "tokenize" || decision.decision === "block",
       )
       return {
-        body: hasReplacement ? JSON.stringify(walked) : body,
+        body: hasReplacement || retokenized ? JSON.stringify(walked) : body,
         decisions,
         parsed: true,
+        retokenized,
       }
     }
-    const result = redactText(body, {
+    const result = redactText(prepare(body), {
       engine: options.engine,
       tokenService: options.tokenService,
       includePatterns: true,
@@ -95,9 +103,10 @@ export function rewriteBody(body, options = {}) {
         recognizer: decision.rule,
       })),
       parsed: false,
+      retokenized,
     }
   } catch {
-    return { body, decisions: [], parsed: false }
+    return { body, decisions: [], parsed: false, retokenized: false }
   }
 }
 

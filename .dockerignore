@@ -5,8 +5,12 @@ data/
 workspace/
 README.md
 codemap.md
+PLAN-REVIEW-pii.md
 scripts/codemap.md
 .slim/
+# Local verification evidence and scratch fixtures are not image content.
+tmp2/
+scratch/
 # Production deployment bundle is docs + an image-only compose file; the build
 # does not need it (the Dockerfile copies seed/ and extensions/ explicitly).
 deploy/

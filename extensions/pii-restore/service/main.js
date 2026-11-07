@@ -6,14 +6,22 @@
 // the answer straight back. Lookup-only: no list/enumerate endpoint exists
 // here or upstream.
 //
-// Auth contract (per-install shared secret, lane D wires the value):
+// Auth contract (per-install shared secret):
 //   - Inbound (host -> this service): Authorization: Bearer <OPENCHAMBER_SERVICE_TOKEN>
 //     (set by the OpenChamber host at spawn; checked on every request).
-//   - Outbound (this service -> plugin): x-pii-restore-secret: <HARNESS_PII_RESTORE_SECRET>
-//     HARNESS_PII_RESTORE_SECRET is injected per install by the entrypoint
-//     environment. It is NEVER hardcoded here, never logged, and never sent
-//     to the panel. When it is absent the service fails closed (500) instead
-//     of calling upstream unauthenticated.
+//   - Outbound (this service -> plugin): x-harness-pii-secret: <restore secret>
+//     (the header the plugin's restore server accepts and documents).
+//   - Secret source: OpenChamber spawns guest services with a strict env
+//     allowlist (PATH, HOME, TMPDIR, locale and XDG dirs; nothing else), so the
+//     per-install restore secret can never reach this process as an env var.
+//     The PII plugin instead materialises it at
+//     ~/.local/share/pii-plugin/restore.secret (mode 0600, same user) whenever
+//     its restore server is enabled; this service reads that file on each
+//     request. HARNESS_PII_RESTORE_SECRET / HARNESS_PII_RESTORE_SECRET_FILE
+//     still win when set, for manual and test runs only.
+//     The value is NEVER hardcoded, never logged, and never sent to the panel.
+//     When it is absent the service fails closed (500) instead of calling
+//     upstream unauthenticated.
 //
 // /session-events exists only because the manifest subscribes to turn-finished
 // with content (the transcript grant that scopes restore to this session's
@@ -24,6 +32,9 @@
 'use strict';
 
 const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const HOST_PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const HOST_TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -32,14 +43,38 @@ if (!HOST_PORT || !HOST_TOKEN) {
   process.exit(1);
 }
 
-// Upstream plugin loopback. Host/port constants only — the secret always
-// comes from the environment (see header comment).
+// Upstream plugin loopback. Host stays loopback; the port is overridable so
+// the self-test can point at a fake plugin.
 const UPSTREAM_HOST = '127.0.0.1';
-const UPSTREAM_PORT = 7331;
+const UPSTREAM_PORT = (() => {
+  const parsed = Number(process.env.HARNESS_PII_RESTORE_PORT || 7331);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 7331;
+})();
 const UPSTREAM_PATH = '/restore';
-const SECRET_HEADER = 'x-pii-restore-secret';
+const SECRET_HEADER = 'x-harness-pii-secret';
 const UPSTREAM_TIMEOUT_MS = 15000;
 const BODY_LIMIT = 256 * 1024;
+
+// Default handoff location written by the PII plugin (see header comment).
+const DEFAULT_SECRET_FILE = path.join(
+  os.homedir(),
+  '.local',
+  'share',
+  'pii-plugin',
+  'restore.secret'
+);
+
+// Env overrides exist for manual/test runs; the file is the real wiring.
+function resolveRestoreSecret() {
+  const direct = (process.env.HARNESS_PII_RESTORE_SECRET || '').trim();
+  if (direct) return direct;
+  const file = process.env.HARNESS_PII_RESTORE_SECRET_FILE || DEFAULT_SECRET_FILE;
+  try {
+    return fs.readFileSync(file, 'utf8').trim();
+  } catch (err) {
+    return '';
+  }
+}
 
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
@@ -67,7 +102,7 @@ function readBody(req) {
 
 function forwardRestore(tokens) {
   return new Promise((resolve) => {
-    const secret = process.env.HARNESS_PII_RESTORE_SECRET || '';
+    const secret = resolveRestoreSecret();
     if (!secret) {
       resolve({ status: 500, body: { error: 'restore secret is not configured' } });
       return;

@@ -26,9 +26,13 @@ either, the built-in reference recognizer scores the same corpus, so the gate
 runs before the image detector is merged. Exit code is **0** only when:
 
 - pattern precision >= **0.95** and pattern recall >= **0.90**;
-- `PERSON` recall >= **0.60** on the synthetic names (labelled synthetic:
-  offline it is scored by a fixed gazetteer over the committed names; the real
-  Presidio NER is checked by the `--analyzer-url` block);
+- `PERSON`/`ORGANIZATION` recall >= **0.60** only when `--analyzer-url` is
+  supplied (real Presidio NER). Offline the embedded pattern engine has no NER,
+  so the tier prints `SKIP` instead of scoring a synthetic gazetteer against
+  itself; it is not a passing gate without the sidecar. NER false positives are
+  reported separately and do not lower the pattern-tier precision. An analyzer
+  error during scoring fails the run when `--analyzer-url` was supplied (no
+  silent SKIP);
 - the offline mode contract passes (below).
 
 Override the gates explicitly when trialling a detector:

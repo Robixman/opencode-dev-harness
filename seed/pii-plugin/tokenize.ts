@@ -23,8 +23,11 @@ const SEQUENCE_PATTERN =
 const MARKER_PATTERN =
   /\[(?:[A-Z][A-Z0-9_]*_BLOCKED|[A-Z][A-Z0-9_]*_REDACTED)\]/g
 
-const PLACEHOLDER_ANCHORED =
-  /^(?:[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{8,16}|(?:EMP|EMAIL|SKU|BIN|ORDER|SITE|TENANT|PHONE|SHIFT|CREDIT_CARD|IBAN|PERSON|LOCATION|ORG|IP|SSN|SECRET)_[0-9]{3,}|\[(?:[A-Z][A-Z0-9_]*_BLOCKED|[A-Z][A-Z0-9_]*_REDACTED)\])$/
+const PLACEHOLDER_HEX_ANCHORED = /^[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{8,16}$/
+const PLACEHOLDER_SEQUENCE_ANCHORED =
+  /^(?:EMP|EMAIL|SKU|BIN|ORDER|SITE|TENANT|PHONE|SHIFT|CREDIT_CARD|IBAN|PERSON|LOCATION|ORG|IP|SSN|SECRET)_[0-9]{3,}$/
+const PLACEHOLDER_MARKER_ANCHORED =
+  /^\[(?:[A-Z][A-Z0-9_]*_BLOCKED|[A-Z][A-Z0-9_]*_REDACTED)\]$/
 
 const URL_PATTERN =
   /\b(?:https?|ftp|wss?):\/\/[^\s<>"'`]+|\bmailto:[^\s<>"'`]+/gi
@@ -206,14 +209,16 @@ export function normaliseValue(type, raw) {
   return comparedNormalised(type, raw)
 }
 
-export function createTokenService({ key, scope = "global" }) {
+export function createTokenService({ key, scope = "global", isKnownToken } = {}) {
   if (!key || key.length < 16) {
     throw new Error("harness-pii: token key material is missing or too short")
   }
   const scopeValue = String(scope ?? "global")
+  const knownToken =
+    typeof isKnownToken === "function" ? isKnownToken : undefined
   const tokenFor = (type, raw) => {
     const trimmed = String(raw ?? "").trim()
-    if (trimmed === "" || isPlaceholder(trimmed)) return trimmed
+    if (trimmed === "" || isProtectedPlaceholder(trimmed, knownToken)) return trimmed
     const canonical = canonicalEntityType(type)
     if (canonical === "SECRET" || canonical === "URL") return trimmed
     const normalised = comparedNormalised(canonical, trimmed)
@@ -231,11 +236,54 @@ export function createTokenService({ key, scope = "global" }) {
       .update(`audit\u0000${scopeValue}\u0000${canonical}\u0000${normalised}`, "utf8")
       .digest("hex")
   }
-  return Object.freeze({ key, scope: scopeValue, tokenFor, valueHmac })
+  return Object.freeze({
+    key,
+    scope: scopeValue,
+    tokenFor,
+    valueHmac,
+    isKnownToken: knownToken,
+  })
 }
 
+/**
+ * Shape-only placeholder check (legacy semantics). A hex-token shape counts
+ * here regardless of whether the vault knows it, so callers that have no vault
+ * membership predicate keep the conservative pass-through.
+ */
 export function isPlaceholder(value) {
-  return PLACEHOLDER_ANCHORED.test(String(value ?? "").trim())
+  const trimmed = String(value ?? "").trim()
+  return (
+    PLACEHOLDER_HEX_ANCHORED.test(trimmed) ||
+    PLACEHOLDER_SEQUENCE_ANCHORED.test(trimmed) ||
+    PLACEHOLDER_MARKER_ANCHORED.test(trimmed)
+  )
+}
+
+/**
+ * Protected-placeholder check used by the tokenizer.
+ *
+ * Sequence tokens and block markers are always protected (never re-minted).
+ * A hex-token shape is protected only when the vault knows the token, so a real
+ * internal ID such as EMP_8FC6ED035FD3 cannot masquerade as a placeholder. When
+ * no predicate is supplied, hex-token shapes stay protected (legacy behavior).
+ */
+export function isProtectedPlaceholder(value, isKnownToken) {
+  const trimmed = String(value ?? "").trim()
+  if (
+    PLACEHOLDER_SEQUENCE_ANCHORED.test(trimmed) ||
+    PLACEHOLDER_MARKER_ANCHORED.test(trimmed)
+  ) {
+    return true
+  }
+  if (!PLACEHOLDER_HEX_ANCHORED.test(trimmed)) return false
+  if (typeof isKnownToken !== "function") return true
+  try {
+    return isKnownToken(trimmed) === true
+  } catch {
+    // A failure to inspect membership must not cause a known token to be
+    // re-minted; stay conservative.
+    return true
+  }
 }
 
 export function extractTokens(text) {
@@ -281,22 +329,52 @@ export function urlRanges(text) {
   return ranges
 }
 
-export function placeholderRanges(text) {
+export function placeholderRanges(text, isKnownToken) {
   const input = String(text ?? "")
   const ranges = []
-  for (const pattern of [TOKEN_PATTERN, SEQUENCE_PATTERN, MARKER_PATTERN]) {
+  const known = typeof isKnownToken === "function" ? isKnownToken : undefined
+  // Hex-token shapes first, so a sequence match cannot claim only the
+  // digit-leading prefix of a hex-shaped internal ID (PHONE_5120390B10B1).
+  const hexRanges = []
+  TOKEN_PATTERN.lastIndex = 0
+  let match
+  while ((match = TOKEN_PATTERN.exec(input)) !== null) {
+    hexRanges.push([match.index, match.index + match[0].length])
+    if (match.index === TOKEN_PATTERN.lastIndex) TOKEN_PATTERN.lastIndex += 1
+  }
+  for (const [start, end] of hexRanges) {
+    // A hex-token range is protected only when the vault knows the token;
+    // otherwise a real internal ID would slip through as a placeholder.
+    let protect = true
+    if (known) {
+      try {
+        protect = known(input.slice(start, end)) === true
+      } catch {
+        protect = true
+      }
+    }
+    if (protect) ranges.push([start, end])
+  }
+  for (const pattern of [SEQUENCE_PATTERN, MARKER_PATTERN]) {
     pattern.lastIndex = 0
-    let match
     while ((match = pattern.exec(input)) !== null) {
-      ranges.push([match.index, match.index + match[0].length])
+      const start = match.index
+      const end = start + match[0].length
+      if (pattern === SEQUENCE_PATTERN && overlaps(hexRanges, start, end)) {
+        // Part of a hex-token shape; the hex rule above decides protection.
+      } else {
+        ranges.push([start, end])
+      }
       if (match.index === pattern.lastIndex) pattern.lastIndex += 1
     }
   }
   return ranges
 }
 
-export function protectedRanges(text) {
-  return [...urlRanges(text), ...placeholderRanges(text)].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+export function protectedRanges(text, isKnownToken) {
+  return [...urlRanges(text), ...placeholderRanges(text, isKnownToken)].sort(
+    (a, b) => a[0] - b[0] || a[1] - b[1],
+  )
 }
 
 function overlaps(ranges, start, end) {
@@ -422,13 +500,17 @@ function normaliseSpan(text, span) {
  */
 export function applyRedactions(text, spans, tokenService, options = {}) {
   const input = String(text ?? "")
-  const placeholders = options.placeholderRanges ?? placeholderRanges(input)
+  const isKnownToken =
+    tokenService && typeof tokenService.isKnownToken === "function"
+      ? tokenService.isKnownToken
+      : undefined
+  const placeholders = options.placeholderRanges ?? placeholderRanges(input, isKnownToken)
   const urls = options.urlRanges ?? urlRanges(input)
   const candidates = []
   for (const item of spans ?? []) {
     const span = normaliseSpan(input, item)
     if (!span) continue
-    if (isPlaceholder(span.raw)) continue
+    if (isProtectedPlaceholder(span.raw, isKnownToken)) continue
     // URLs are never tokenised, but a secret embedded in a URL query is still a
     // secret incident: allow SECRET spans through the URL guard.
     if (overlaps(placeholders, span.start, span.end)) continue

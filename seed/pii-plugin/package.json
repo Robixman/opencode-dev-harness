@@ -21,13 +21,16 @@
     "audit.ts",
     "cache.ts",
     "heartbeat.ts",
+    "log.ts",
     "restore-server.ts",
+    "restore-text.ts",
+    "http-restore.ts",
     "config.ts",
     "self-test.ts",
     "README.md"
   ],
   "scripts": {
-    "check": "node --check index.ts && node --check analyze-client.ts && node --check tokenize.ts && node --check patterns.ts && node --check redact.ts && node --check seams.ts && node --check body-rewrite.ts && node --check vault.ts && node --check audit.ts && node --check cache.ts && node --check heartbeat.ts && node --check restore-server.ts && node --check config.ts && node --check self-test.ts",
+    "check": "node --check index.ts && node --check analyze-client.ts && node --check tokenize.ts && node --check patterns.ts && node --check redact.ts && node --check seams.ts && node --check body-rewrite.ts && node --check vault.ts && node --check audit.ts && node --check cache.ts && node --check heartbeat.ts && node --check log.ts && node --check restore-server.ts && node --check restore-text.ts && node --check http-restore.ts && node --check config.ts && node --check self-test.ts",
     "self-test": "node self-test.ts"
   },
   "engines": {

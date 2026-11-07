@@ -344,15 +344,72 @@ grep -q "mode=$PII_EXPECT_MODE" "$ready"
 PII_PLUGIN_CHECK
   echo "PII plugin registered in the global opencode.json (mode=$pii_mode)"
 
+  # OpenCode loads config + plugins lazily, on the FIRST location-scoped API
+  # request (in a real deployment the UI's first load sends it). A headless
+  # verify stack produces no such traffic, so the plugin hook would never load
+  # and the heartbeat could never appear, however long the gate waited (this
+  # made every headless run fail at this check). Send that request ourselves:
+  # find the managed `opencode serve` process, read its port and password from
+  # /proc, and GET /api/config with basic auth (username "opencode").
+  pii_trigger_ok=0
+  pii_trigger_tries=0
+  while [ "$pii_trigger_tries" -lt 12 ]; do
+    if compose exec -T --user harness "$SERVICE" sh -s <<'PII_TRIGGER' 2>/dev/null; then
+set -eu
+pid=""
+for d in /proc/[0-9]*; do
+  args=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null) || continue
+  first=$(printf '%s\n' "$args" | head -n 1)
+  case "$first" in opencode|*/opencode) ;; *) continue ;; esac
+  printf '%s\n' "$args" | grep -qx serve || continue
+  pid=${d#/proc/}
+  break
+done
+test -n "$pid"
+args=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)
+port=$(printf '%s\n' "$args" | grep -A1 '^--port$' | tail -n 1)
+test -n "$port"
+envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || exit 1
+password=$(printf '%s\n' "$envs" | sed -n 's/^OPENCODE_PASSWORD=//p' | head -n 1)
+test -n "$password" || password=$(printf '%s\n' "$envs" | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -n 1)
+test -n "$password"
+PII_TRIGGER_PORT="$port" PII_TRIGGER_PASSWORD="$password" node -e '
+const port = process.env.PII_TRIGGER_PORT
+const password = process.env.PII_TRIGGER_PASSWORD
+fetch("http://127.0.0.1:" + port + "/api/config", {
+  headers: {
+    authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64"),
+    accept: "application/json",
+  },
+  signal: AbortSignal.timeout(20000),
+}).then((r) => process.exit(r.status === 200 ? 0 : 1)).catch(() => process.exit(1))
+'
+PII_TRIGGER
+      pii_trigger_ok=1
+      break
+    fi
+    pii_trigger_tries=$((pii_trigger_tries + 1))
+    sleep 5
+  done
+  if [ "$pii_trigger_ok" = "1" ]; then
+    echo "OpenCode lazy initialization triggered (GET /api/config)"
+  else
+    echo "warning: could not trigger OpenCode's lazy initialization; plugins may never load" >&2
+  fi
+
   # Plugin-loaded assertion: the readiness marker proves the entrypoint
   # registered and exported the contract, but only a fresh heartbeat proves
   # the OpenCode process loaded the hook. The entrypoint clears leftovers at
   # boot, so absent means "never loaded this boot" and stale means "loaded
-  # and then died". Poll briefly: OpenChamber starts OpenCode asynchronously
-  # after container start, so the first beat can lag behind container health.
+  # and then died". Activation happens on the first location-scoped request
+  # (sent above) and can take a while while side plugins initialize on a cold
+  # home cache; allow 300s (override with HARNESS_VERIFY_HEARTBEAT_TRIES,
+  # 5s apart).
+  pii_beat_max="${HARNESS_VERIFY_HEARTBEAT_TRIES:-60}"
+  echo "waiting for the OpenCode process to load the PII hook"
   pii_beat_ok=0
   pii_beat_tries=0
-  while [ "$pii_beat_tries" -lt 12 ]; do
+  while [ "$pii_beat_tries" -lt "$pii_beat_max" ]; do
     if compose exec -T --user harness "$SERVICE" sh -s <<'PII_BEAT_POLL' 2>/dev/null; then
 set -eu
 beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
@@ -367,17 +424,91 @@ PII_BEAT_POLL
     sleep 5
   done
   if [ "$pii_beat_ok" != "1" ]; then
-    compose exec -T --user harness "$SERVICE" sh -s <<'PII_BEAT_DIAGNOSE' >&2 || true
+    compose exec -T -e PII_BEAT_WAIT_S="$((pii_beat_max * 5))" --user harness "$SERVICE" sh -s <<'PII_BEAT_DIAGNOSE' >&2 || true
 beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
 if [ -f "$beat" ]; then
   echo "PII plugin heartbeat is stale ($(($(date +%s) - $(stat -c %Y "$beat" 2>/dev/null || echo 0)))s); the hook loaded and then died" >&2
 else
-  echo "PII plugin heartbeat absent after 60s; the hook never loaded this boot (check the OpenCode log for harness-pii errors)" >&2
+  echo "PII plugin heartbeat absent after ${PII_BEAT_WAIT_S}s; the hook never loaded this boot" >&2
+fi
+found=""
+for d in /proc/[0-9]*; do
+  cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  case "$cmd" in *opencode*) found="$found
+  $d: $cmd" ;; esac
+done
+echo "--- opencode process: ${found:-not running}" >&2
+oclog="$HOME/.local/share/opencode/log/opencode.log"
+if [ -f "$oclog" ]; then
+  echo "--- last 20 lines of $oclog:" >&2
+  tail -n 20 "$oclog" >&2
+else
+  echo "--- no OpenCode log at $oclog (OpenCode never started)" >&2
+fi
+piilog="$HOME/.local/share/pii-plugin/pii.log"
+if [ -f "$piilog" ]; then
+  echo "--- last 10 lines of $piilog:" >&2
+  tail -n 10 "$piilog" >&2
 fi
 PII_BEAT_DIAGNOSE
     exit 1
   fi
   echo "PII plugin heartbeat fresh; hook loaded"
+
+  # Restore-path gate. The loopback endpoint must answer (a plugin reload race
+  # used to leave it dead, defect D1), and the plugin must have materialised the
+  # shared secret where the guest service can read it: OpenChamber spawns guest
+  # services with an allowlisted env only, so the secret travels by file.
+  pii_restore_enabled="$(compose exec -T --user harness "$SERVICE" sh -c \
+    'printf %s "${HARNESS_PII_RESTORE_ENABLED:-1}"' 2>/dev/null || true)"
+  [ -n "$pii_restore_enabled" ] || pii_restore_enabled=1
+  pii_restore_enabled="$(printf '%s' "$pii_restore_enabled" | tr '[:upper:]' '[:lower:]')"
+  case "$pii_restore_enabled" in
+    0|false|no|off)
+      echo "PII restore: disabled (HARNESS_PII_RESTORE_ENABLED=$pii_restore_enabled); restore-path checks skipped"
+      ;;
+    *)
+      pii_restore_port="$(compose exec -T --user harness "$SERVICE" sh -c \
+        'printf %s "${HARNESS_PII_RESTORE_PORT:-7331}"' 2>/dev/null || true)"
+      [ -n "$pii_restore_port" ] || pii_restore_port=7331
+      pii_restore_ok=0
+      pii_tries=0
+      while [ "$pii_tries" -lt 30 ]; do
+        if compose exec -T -e PII_RESTORE_PROBE_PORT="$pii_restore_port" --user harness "$SERVICE" \
+          node -e 'fetch("http://127.0.0.1:"+process.env.PII_RESTORE_PROBE_PORT+"/health").then(function(r){process.exit(r.ok?0:1)}).catch(function(){process.exit(1)})' \
+          2>/dev/null; then
+          pii_restore_ok=1
+          break
+        fi
+        pii_tries=$((pii_tries + 1))
+        sleep 2
+      done
+      if [ "$pii_restore_ok" != "1" ]; then
+        echo "PII restore endpoint did not answer at 127.0.0.1:$pii_restore_port/health after 60s (plugin reload race, defect D1); diagnostics: \$HOME/.local/share/pii-plugin/pii.log and the OpenCode log" >&2
+        exit 1
+      fi
+      echo "PII restore endpoint healthy at 127.0.0.1:$pii_restore_port"
+
+      compose exec -T --user harness "$SERVICE" sh -s <<'PII_RESTORE_SECRET_CHECK'
+set -eu
+secret_file="$HOME/.local/share/pii-plugin/restore.secret"
+test -f "$secret_file" || {
+  echo "PII restore secret file missing: $secret_file (the plugin never materialised it for the guest service)" >&2
+  exit 1
+}
+mode="$(stat -c %a "$secret_file" 2>/dev/null || echo unknown)"
+test "$mode" = "600" || {
+  echo "PII restore secret file mode is $mode, expected 600: $secret_file" >&2
+  exit 1
+}
+test -s "$secret_file" || {
+  echo "PII restore secret file is empty: $secret_file" >&2
+  exit 1
+}
+PII_RESTORE_SECRET_CHECK
+      echo "PII restore secret handoff file present (mode 0600)"
+      ;;
+  esac
 
   # Folder install is asynchronous (the entrypoint waits for /health first).
   pii_restore_ready=0

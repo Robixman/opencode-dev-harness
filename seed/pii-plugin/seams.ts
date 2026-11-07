@@ -15,15 +15,9 @@ import { analyze } from "./analyze-client.ts"
 import { rewriteBody } from "./body-rewrite.ts"
 import { cacheKey, hashText } from "./cache.ts"
 import { redactText } from "./redact.ts"
+import { log } from "./log.ts"
 
-export function log(message) {
-  try {
-    // Never include message text, token values or raw values in logs.
-    console.error(`[harness-pii] ${message}`)
-  } catch {
-    // Logging must never break a request.
-  }
-}
+export { log }
 
 export function safeError(error) {
   if (!error) return "unknown"
@@ -194,8 +188,17 @@ export async function runPrimarySeam(event, runtime) {
   const sessionId = String(event?.sessionID ?? "")
   const results = []
   for (const unit of units) {
-    const text = unit.get()
-    if (typeof text !== "string" || text === "") continue
+    const rawText = unit.get()
+    if (typeof rawText !== "string" || rawText === "") continue
+    // Tool-call inputs are redacted with the pattern engine only (no NER).
+    // Values restored into the transcript by the output seams must therefore
+    // be put back to their exact tokens first, or a restored PERSON/ORG name
+    // would reach the provider raw. Text units keep using the analyzer, which
+    // is context-aware; the exact index is deliberately not applied there.
+    const text =
+      unit.useAnalyzer === false && typeof runtime.retokenize === "function"
+        ? runtime.retokenize(rawText)
+        : rawText
     const partHash = hashText(text)
     const key = cacheKey(text, config.policyVersion)
     const alreadySeen = skip.has(sessionId, partHash)
@@ -248,13 +251,16 @@ export async function runSecondChance(event, runtime) {
       engine: runtime.engine,
       tokenService: runtime.tokenService,
       ipAllowlist: runtime.config.ipAllowlist,
+      retokenize: runtime.retokenize,
     })
     const hasReplacement = result.decisions.some(
       (decision) => decision.decision === "tokenize" || decision.decision === "block",
     )
     // Do not replace a body for a JSON whitespace-only re-serialisation or an
-    // allowlisted-IP "keep": provider prompt caches key on the exact bytes.
-    const changed = hasReplacement && result.body !== raw
+    // allowlisted-IP "keep": provider prompt caches key on the exact bytes. A
+    // retokenised restored value must be sent even though it mints no new
+    // decision (the mapping already exists).
+    const changed = (hasReplacement || result.retokenized) && result.body !== raw
     if (runtime.config.mode === "enforce" && changed) {
       const nextHeaders = new Headers(headers || undefined)
       nextHeaders.delete("content-length")

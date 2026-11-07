@@ -15,7 +15,9 @@ import {
   openSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
+  writeFileSync,
   writeSync,
 } from "node:fs"
 import { homedir } from "node:os"
@@ -111,9 +113,34 @@ export function loadConfig(env = process.env) {
     restoreEnabled: !/^(0|false|no|off)$/i.test(
       String(envValue(env, "HARNESS_PII_RESTORE_ENABLED") ?? "true").trim(),
     ),
+    /**
+     * Restore vault-known tokens in model output and tool inputs. Without this
+     * the UI shows tokens whenever the model copies one, and subagents/tools
+     * receive the pseudonym instead of the real value.
+     */
+    restoreOutput: !/^(0|false|no|off)$/i.test(
+      String(envValue(env, "HARNESS_PII_RESTORE_OUTPUT") ?? "true").trim(),
+    ),
+    /**
+     * Force provider transport to HTTP while restore is on. Some provider
+     * plugins (openai, xai, azure) default to a WebSocket transport, which
+     * bypasses session.http.response; streamed assistant text would keep its
+     * tokens. Set HARNESS_PII_HTTP_ONLY=0 to allow WebSocket again.
+     */
+    httpOnlyTransport: !/^(0|false|no|off)$/i.test(
+      String(envValue(env, "HARNESS_PII_HTTP_ONLY") ?? "true").trim(),
+    ),
     restoreHost: "127.0.0.1",
     restorePort: portNumber(envValue(env, "HARNESS_PII_RESTORE_PORT"), DEFAULT_RESTORE_PORT),
     vaultKeyFile: envValue(env, "HARNESS_PII_VAULT_KEY_FILE"),
+    /**
+     * Tools whose arguments must keep tokens instead of being restored to raw
+     * values (network egress). Replace the list for MCP search/fetch tools.
+     */
+    egressTools: String(envValue(env, "HARNESS_PII_EGRESS_TOOLS") ?? "webfetch,websearch")
+      .split(/[,\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean),
   })
 }
 
@@ -181,6 +208,34 @@ export function deriveRestoreSecret(tokenKey, env = process.env) {
   return createHmac("sha256", tokenKey)
     .update("harness-pii-restore:v1", "utf8")
     .digest("hex")
+}
+
+/**
+ * Materialise the effective restore secret at <stateDir>/restore.secret (0600).
+ *
+ * OpenChamber guest services inherit only an allowlisted env subset, so the
+ * pii-restore guest cannot rely on HARNESS_PII_RESTORE_SECRET being present.
+ * Written atomically (temp file + rename) so a reader never sees a partial
+ * secret. Returns the file path.
+ */
+export function writeRestoreSecretFile(stateDir, secret, options = {}) {
+  const dir = stateDir || join(homedir(), ".local", "share", "pii-plugin")
+  ensureDir(dir)
+  const path = options.path || join(dir, "restore.secret")
+  const temporary = `${path}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`
+  writeFileSync(temporary, `${String(secret ?? "")}\n`, { mode: 0o600 })
+  try {
+    chmodSync(temporary, 0o600)
+  } catch {
+    // Best effort.
+  }
+  renameSync(temporary, path)
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Best effort.
+  }
+  return path
 }
 
 function endsWithNewline(path) {

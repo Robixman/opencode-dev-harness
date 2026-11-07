@@ -592,10 +592,14 @@ export function scan(text, engine) {
 }
 
 export function adHocRecognizers(engine) {
-  if (!engine || !Array.isArray(engine.patterns)) return []
   const groups = new Map()
-  for (const pattern of engine.patterns) {
-    if (BUILTIN_ENTITIES.has(pattern.entity)) continue
+  const seen = new Set()
+  const add = (pattern) => {
+    if (!pattern || typeof pattern !== "object") return
+    if (BUILTIN_ENTITIES.has(pattern.entity)) return
+    const key = `${pattern.entity}\u0000${pattern.name}\u0000${pattern.source}`
+    if (seen.has(key)) return
+    seen.add(key)
     const list = groups.get(pattern.entity) ?? []
     list.push({
       name: pattern.name,
@@ -604,6 +608,16 @@ export function adHocRecognizers(engine) {
     })
     groups.set(pattern.entity, list)
   }
+  if (engine && Array.isArray(engine.patterns)) {
+    for (const pattern of engine.patterns) add(pattern)
+  }
+  // Always extend the sidecar with the embedded patterns, not just the ones a
+  // successful /recognizers sync happened to return. The sidecar registry only
+  // knows the recognizers its YAML lists; entities the harness defines itself
+  // (SITE, TENANT, SECRET, SHIFT, ...) exist only here, and building the
+  // ad-hoc set from the synced engine alone silently dropped them from live
+  // traffic (offline/embedded runs still caught them, which hid the gap).
+  for (const pattern of fallbackEngine().patterns) add(pattern)
   return [...groups.entries()].map(([entity, patterns]) => ({
     name: `harness_${entity.toLowerCase()}`,
     supported_entity: entity,

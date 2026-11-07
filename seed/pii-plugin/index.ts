@@ -7,30 +7,46 @@
  * Second-chance seam: session.http.request rewrites the final serialized body
  * with the same tokenizer/vault. It never aborts the model call.
  *
- * Explicitly NOT used for redaction: pre-persist prompt hooks and tool-result
- * post hooks; those mutate the stored transcript before persistence. The
- * response hook is not used because it buffers the provider stream.
+ * Restore seams (enforce mode): session.http.response turns vault-known tokens
+ * back into raw values in the provider response *as it streams*, before the
+ * host persists assistant text and tool-input deltas; tool.execute.before does
+ * the same for tool arguments before the tool runs. Without them a model that
+ * copies a token would persist the token (and the UI would show it), and a
+ * subagent would receive a token instead of the real value. The transform is
+ * incremental — it never buffers the whole provider stream — and every event
+ * fails open to the original bytes.
+ *
+ * Seam ordering in practice: the primary seam does almost all tokenising; the
+ * second chance normally sees already-tokenised text and is a no-op. A sporadic
+ * second_chance tokenize can precede a primary cluster, so audit order is not a
+ * reliable seam-order signal. Both mutations still land in the outgoing body,
+ * and the known-token rule keeps either pass idempotent.
  */
 
 import { Effect } from "effect"
 import { AuditLog } from "./audit.ts"
 import { LruCache, SessionSkip } from "./cache.ts"
-import { loadConfig, loadTokenKey, deriveRestoreSecret } from "./config.ts"
+import {
+  deriveRestoreSecret,
+  loadConfig,
+  loadTokenKey,
+  writeRestoreSecretFile,
+} from "./config.ts"
 import { startHeartbeat } from "./heartbeat.ts"
+import { restoreHttpResponse } from "./http-restore.ts"
+import { log } from "./log.ts"
 import { adHocRecognizers, loadPatternEngine } from "./patterns.ts"
-import { startRestoreServer } from "./restore-server.ts"
+import { startRestoreServerWithRetry } from "./restore-server.ts"
 import { runPrimarySeam, runSecondChance, safeError } from "./seams.ts"
+import {
+  RetokenizeIndex,
+  restoreToolInput,
+  restoreTokens,
+  retokenizeToolInput,
+  seedRetokenizeIndex,
+} from "./restore-text.ts"
 import { createTokenService } from "./tokenize.ts"
-import { VaultStore } from "./vault.ts"
-
-function log(message) {
-  try {
-    // Never include message text, token values or raw values in logs.
-    console.error(`[harness-pii] ${message}`)
-  } catch {
-    // Logging must never break a request.
-  }
-}
+import { getVaultStore } from "./vault.ts"
 
 function contextHook(event, runtime) {
   return Effect.promise(() => runPrimarySeam(event, runtime)).pipe(
@@ -54,6 +70,46 @@ function httpHook(event, runtime) {
   )
 }
 
+function responseHook(event, runtime) {
+  return Effect.sync(() => {
+    try {
+      restoreHttpResponse(event, runtime)
+    } catch (error) {
+      log(`response restore skipped (${safeError(error)})`)
+    }
+  })
+}
+
+/** Network-egress tools must never receive restored raw values. */
+function isEgressTool(runtime, name) {
+  const configured = runtime?.config?.egressTools
+  return Array.isArray(configured) && configured.includes(String(name))
+}
+
+function toolHook(event, runtime) {
+  return Effect.sync(() => {
+    try {
+      if (runtime.config.mode !== "enforce" || !event || event.input === undefined) return
+      if (isEgressTool(runtime, event.tool)) {
+        // The persisted transcript is raw (restored at http.response); put the
+        // pseudonyms back so a model-authored URL/search cannot exfiltrate the
+        // raw value to an arbitrary endpoint.
+        const next = retokenizeToolInput(event.input, runtime.retokenize)
+        if (next !== event.input) event.input = next
+        return
+      }
+      const next = restoreToolInput(event.input, {
+        restore: (text) => restoreTokens(text, runtime.vault),
+        onRestore: (token, raw) => runtime.retokenizeIndex.remember(token, raw),
+      })
+      if (next !== event.input) event.input = next
+    } catch (error) {
+      // execute.before may reject the tool call; restore must never do that.
+      log(`tool input restore skipped (${safeError(error)})`)
+    }
+  })
+}
+
 export default {
   id: "harness-pii",
   effect: (ctx) =>
@@ -65,17 +121,27 @@ export default {
       }
 
       const tokenKey = loadTokenKey(config)
-      const tokenService = createTokenService({ key: tokenKey, scope: config.scope })
-      const vault = new VaultStore(config.stateDir, {
+      const vault = getVaultStore(config.stateDir, {
         vaultPath: config.vaultPath,
         keyFile: config.vaultKeyFile,
         rotate: config.rotateVaultKey,
+      })
+      const tokenService = createTokenService({
+        key: tokenKey,
+        scope: config.scope,
+        // Cross-instance minted tokens must be recognised so re-redaction stays
+        // idempotent; vault.has() refreshes from disk on an in-memory miss.
+        isKnownToken: (token) => vault.has(token),
       })
       const audit = new AuditLog(config.auditPath, {
         mode: config.mode,
         policyVersion: config.policyVersion,
         tokenService,
       })
+      const retokenizeIndex = new RetokenizeIndex()
+      const seeded = seedRetokenizeIndex(retokenizeIndex, vault)
+      if (seeded > 0) log(`restore index seeded with ${seeded} entity value(s)`)
+      const retokenize = (text) => retokenizeIndex.apply(text)
       const engineResult = yield* Effect.promise(() =>
         loadPatternEngine({
           url: config.analyzerUrl,
@@ -92,6 +158,8 @@ export default {
         adHoc: adHocRecognizers(engineResult.engine),
         cache: new LruCache(config.cacheSize),
         skip: new SessionSkip(),
+        retokenizeIndex,
+        retokenize,
         degradedLogged: false,
       }
       log(
@@ -99,29 +167,74 @@ export default {
           (engineResult.error ? ` sync_error=${engineResult.error}` : ""),
       )
 
-      if (config.restoreEnabled) {
-        const restore = yield* Effect.promise(async () => {
+      if (config.mode === "enforce" && config.restoreOutput && config.httpOnlyTransport) {
+        // Provider WebSocket transport bypasses session.http.response (the
+        // host only installs that middleware on the HTTP path), so streamed
+        // assistant text would keep tokens. Force the documented HTTP transport;
+        // tool.execute.before remains a backstop either way. The provider state
+        // is rebuilt from scratch on every read, so log the first pass only.
+        let transportForcedLogged = false
+        yield* ctx.provider.transform((providers) => {
           try {
-            return await startRestoreServer({
-              vault,
-              secret: deriveRestoreSecret(tokenKey),
-              host: config.restoreHost,
-              port: config.restorePort,
-              mode: config.mode,
-            })
+            let forced = 0
+            for (const record of providers.list()) {
+              providers.update(record.provider.id, (provider) => {
+                if (provider.settings?.transport === "http") return
+                provider.settings = { ...(provider.settings ?? {}), transport: "http" }
+                forced += 1
+              })
+            }
+            if (forced > 0 && !transportForcedLogged) {
+              transportForcedLogged = true
+              log(`provider transport forced to http (${forced})`)
+            }
           } catch (error) {
-            log(`restore server unavailable (${safeError(error)})`)
-            return null
+            // A provider edit must never break provider reads.
+            if (!transportForcedLogged) {
+              transportForcedLogged = true
+              log(`provider transport forcing skipped (${safeError(error)})`)
+            }
           }
         })
-        if (restore) {
-          yield* Effect.addFinalizer(() => Effect.promise(() => restore.close()))
-          log(`restore server listening on ${restore.host}:${restore.port}`)
+      }
+
+      if (config.restoreEnabled) {
+        const restoreSecret = deriveRestoreSecret(tokenKey)
+        try {
+          // Guest services inherit only an allowlisted env subset, so the
+          // effective secret is also materialised for the pii-restore guest.
+          writeRestoreSecretFile(config.stateDir, restoreSecret)
+        } catch (error) {
+          log(`restore secret file unavailable (${safeError(error)})`)
         }
+        // Start in the background: hooks must register immediately even while
+        // another plugin instance still owns the fixed restore port.
+        const restoreLoop = startRestoreServerWithRetry({
+          vault,
+          secret: restoreSecret,
+          host: config.restoreHost,
+          port: config.restorePort,
+          mode: config.mode,
+          onBound: (handle) => log(`restore server listening on ${handle.host}:${handle.port}`),
+          onRetry: (error, attempt) => {
+            // Log the first retry and then only every 20th to avoid log spam
+            // while a superseded instance still holds the port.
+            if (attempt === 1 || attempt % 20 === 0) {
+              log(`restore server retry ${attempt} (${safeError(error)})`)
+            }
+          },
+          onFatal: (error) => log(`restore server unavailable (${safeError(error)})`),
+        })
+        yield* Effect.addFinalizer(() => Effect.sync(() => restoreLoop.stop()))
       }
 
       yield* ctx.session.hook("context", (event) => contextHook(event, runtime))
       yield* ctx.session.hook("http.request", (event) => httpHook(event, runtime))
+
+      if (config.mode === "enforce" && config.restoreOutput) {
+        yield* ctx.session.hook("http.response", (event) => responseHook(event, runtime))
+        yield* ctx.tool.hook("execute.before", (event) => toolHook(event, runtime))
+      }
 
       // Liveness proof for the verify gate: config presence cannot show the
       // hook loaded, but a fresh heartbeat can. Best-effort by design.

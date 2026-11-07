@@ -202,3 +202,149 @@ export function startRestoreServer(options = {}) {
     })
   })
 }
+
+function isAddressInUse(error) {
+  if (!error) return false
+  if (error.code === "EADDRINUSE") return true
+  return /EADDRINUSE/.test(String(error.message || ""))
+}
+
+/**
+ * Retry wrapper around startRestoreServer.
+ *
+ * The host loads a plugin several times per cycle and disposes superseded
+ * instances. Only one instance can bind the fixed restore port; the others see
+ * EADDRINUSE and must wait until the owner is disposed. Retries happen only for
+ * EADDRINUSE — a missing vault or secret is fatal and reported once.
+ *
+ * @param {object} options same as startRestoreServer, plus:
+ * @param {number} [options.retryMs=500]
+ * @param {(handle: object) => void} [options.onBound]
+ * @param {(error: Error, attempt: number) => void} [options.onRetry]
+ * @param {(error: Error) => void} [options.onFatal]
+ * @returns {{ stop: () => Promise<void>, whenBound: Promise<object|null> }}
+ */
+export function startRestoreServerWithRetry(options = {}) {
+  const retryMs =
+    Number.isFinite(Number(options.retryMs)) && Number(options.retryMs) > 0
+      ? Number(options.retryMs)
+      : 500
+  const onBound = typeof options.onBound === "function" ? options.onBound : null
+  const onRetry = typeof options.onRetry === "function" ? options.onRetry : null
+  const onFatal = typeof options.onFatal === "function" ? options.onFatal : null
+
+  let stopped = false
+  let handle = null
+  let timer = null
+  let attempt = 0
+  let settled = false
+  let resolveBound
+  const whenBound = new Promise((resolve) => {
+    resolveBound = resolve
+  })
+  const finish = (value) => {
+    if (settled) return
+    settled = true
+    resolveBound(value)
+  }
+
+  const schedule = () => {
+    if (stopped) return
+    try {
+      timer = setTimeout(attemptBind, retryMs)
+      if (timer && typeof timer.unref === "function") timer.unref()
+    } catch {
+      timer = null
+    }
+  }
+
+  const attemptBind = () => {
+    timer = null
+    if (stopped) {
+      finish(null)
+      return
+    }
+    attempt += 1
+    let pending
+    try {
+      pending = startRestoreServer(options)
+    } catch (error) {
+      // Synchronous validation failure (missing vault/secret): fatal.
+      stopped = true
+      if (onFatal) onFatal(error)
+      finish(null)
+      return
+    }
+    Promise.resolve(pending).then(
+      (bound) => {
+        if (stopped) {
+          // stop() ran while the listen was in flight; never leave an orphan.
+          try {
+            Promise.resolve(bound.close()).catch(() => {})
+          } catch {
+            // Best effort.
+          }
+          finish(null)
+          return
+        }
+        handle = bound
+        finish(bound)
+        if (onBound) {
+          try {
+            onBound(bound)
+          } catch {
+            // A callback must not break the server.
+          }
+        }
+      },
+      (error) => {
+        if (stopped) {
+          finish(null)
+          return
+        }
+        if (isAddressInUse(error)) {
+          if (onRetry) {
+            try {
+              onRetry(error, attempt)
+            } catch {
+              // Best effort.
+            }
+          }
+          schedule()
+          return
+        }
+        stopped = true
+        if (onFatal) onFatal(error)
+        finish(null)
+      },
+    )
+  }
+
+  // Start immediately; callers must not block on binding.
+  attemptBind()
+
+  return {
+    whenBound,
+    stop: () => {
+      stopped = true
+      if (timer) {
+        try {
+          clearTimeout(timer)
+        } catch {
+          // Ignore teardown errors.
+        }
+        timer = null
+      }
+      const current = handle
+      handle = null
+      finish(null)
+      // Only the owner closes: handle is non-null only when this loop bound it.
+      if (!current) return Promise.resolve()
+      try {
+        return Promise.resolve(current.close())
+      } catch {
+        return Promise.resolve()
+      }
+    },
+  }
+}

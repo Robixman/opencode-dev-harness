@@ -73,7 +73,11 @@ Edit `.env` (mode 0600 — it holds secrets):
 
 - `OPENCHAMBER_UI_PASSWORD` — required, `openssl rand -base64 24`
 - `HARNESS_PII_TOKEN_KEY` — required in enforce mode, `openssl rand -hex 32`
-- `HARNESS_PII_RESTORE_SECRET` — required in enforce mode, `openssl rand -hex 32`
+- `HARNESS_PII_RESTORE_SECRET` — required in enforce mode, `openssl rand -hex 32`.
+  The plugin also materialises this value at
+  `~/.local/share/pii-plugin/restore.secret` (mode 0600) so the `pii-restore`
+  panel's guest service can read it — OpenChamber strips non-allowlisted
+  variables from guest-service environments, so it cannot arrive as an env var
 - `HARNESS_IMAGE` / `HARNESS_PII_IMAGE` — the exact versioned references
   (`ghcr.io/you/ai-harness:0.0.1` and `...-pii-analyzer:0.0.1`, or the local
   names from `docker load`)
@@ -120,3 +124,20 @@ docker compose exec harness \
   are audited, raw text is sent — only for a deliberate temporary window).
 - The analyzer is memory-hungry (spaCy `en_core_web_lg`): ~2 GB limit is set
   in the compose file; give it time on a cold start (60 s start period).
+- Settings → Providers says "Failed to load provider authentication methods":
+  OpenCode answers `LocationNotFoundError` (HTTP 404) when the request names a
+  directory that does not exist in the container. OpenChamber keeps the last
+  working directory in browser `localStorage`, so a path from a previous host
+  or a 1:1 mount survives `docker compose down -v`. Switch to `/workspace` in
+  the UI, or clear `lastDirectory`/`homeDirectory` in DevTools → Application →
+  Local Storage. Confirm with
+  `curl -fsS -u opencode:$PW "http://127.0.0.1:$PORT/api/integration?location%5Bdirectory%5D=%2Fworkspace"`.
+- Booting or opening Settings during a config reload shows the same toast:
+  OpenChamber's API gate answers 404 while the managed OpenCode restarts. Wait
+  for `Detected OpenCode port` in the log and reload the page.
+- The image never resolves `oh-my-opencode-slim` through the registry: it
+  registers the plugin by absolute path and boots from the bundled models.dev
+  snapshot (`HARNESS_MODELS_FETCH=1` re-enables the live catalog fetch). A
+  blocked, slow or proxied registry therefore cannot delay boot, and
+  `npm ERR!`/registry errors at startup mean the config still has a bare plugin
+  name — restart the container to re-apply the pin, or fix the entry by hand.

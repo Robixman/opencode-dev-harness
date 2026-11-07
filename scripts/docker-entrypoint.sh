@@ -99,6 +99,14 @@ fi
 #   HARNESS_PII_TOKEN_KEY            HMAC key for TYPE_<12hex> tokens
 #   HARNESS_PII_RESTORE_SECRET       per-install loopback restore secret
 #
+# Restore-secret handoff: the secret is exported to the OpenCode server env AND
+# materialised by the plugin at ~/.local/share/pii-plugin/restore.secret (0600)
+# whenever the restore server is enabled. OpenChamber spawns guest services with
+# a strict env allowlist (PATH, HOME, USER, LOGNAME, SHELL, TMPDIR, TZ, LANG*,
+# XDG dirs — nothing else), so the PII Restore service cannot inherit the
+# secret; it reads that file (same user) instead. Do not add the secret to any
+# guest manifest or log line.
+#
 # OpenChamber owns and rewrites its own opencode.managed.json on every start;
 # the plugin therefore lives in the user's global opencode.json, a layer
 # OpenChamber never rewrites. OpenCode unions plugins across layers, so the
@@ -499,6 +507,8 @@ pii_restore_main() {
 
   if [ "$PII_MODE" = "enforce" ] && ! pii_nonempty "$PII_RESTORE_SECRET"; then
     pii_restore_log "restore secret absent; the panel forwarder will fail closed"
+  elif pii_nonempty "$PII_RESTORE_SECRET"; then
+    pii_restore_log "restore secret is in the OpenCode env and the plugin writes ~/.local/share/pii-plugin/restore.secret for the guest service (OpenChamber strips non-allowlisted env)"
   fi
   return 0
 }
@@ -556,6 +566,41 @@ if [ -n "${HARNESS_SMALL_MODEL:-}" ]; then
       log "warning: HARNESS_SMALL_MODEL='$HARNESS_SMALL_MODEL' has no provider prefix; leaving small-model defaults alone"
       ;;
   esac
+fi
+
+# --- 3c. pinned plugin path -----------------------------------------------
+# The oh-my-opencode-slim plugin is registered by the absolute path of the
+# image's global install, not its bare npm name. OpenCode resolves a bare
+# package name through the npm registry at runtime: on a fresh home cache a
+# blocked or slow registry hangs OpenCode's boot indefinitely (no heartbeat,
+# no plugins), and a reachable registry silently drifts the plugin off the
+# pinned image version (observed: image 3.0.6, runtime @latest 3.0.7) despite
+# autoupdate=false. The seed is patched at build time; this re-applies the
+# same rewrite to homes seeded by older images so upgrades stop depending on
+# the npm cache. Fail-open: a missing jq or config just leaves the entry as is.
+# Both opencode.json and opencode.jsonc are handled; OpenCode reads either.
+if [ -d /usr/local/lib/node_modules/oh-my-opencode-slim ] \
+   && command -v jq >/dev/null 2>&1; then
+  for _omo_cfg in "$CONFIG_DIR/opencode.json" "$CONFIG_DIR/opencode.jsonc"; do
+    [ -f "$_omo_cfg" ] || continue
+    if jq --arg omo /usr/local/lib/node_modules/oh-my-opencode-slim \
+         '(if has("plugin") then .plugin |= map(if . == "oh-my-opencode-slim" then $omo else . end) else . end)
+           | (if has("plugins") then .plugins |= map(if . == "oh-my-opencode-slim" then $omo
+               elif (type == "object" and .package == "oh-my-opencode-slim") then (.package = $omo)
+               else . end) else . end)' \
+         "$_omo_cfg" >"$CONFIG_DIR/.opencode.json.plugin.tmp" 2>/dev/null; then
+      if cmp -s "$CONFIG_DIR/.opencode.json.plugin.tmp" "$_omo_cfg"; then
+        rm -f "$CONFIG_DIR/.opencode.json.plugin.tmp"
+      else
+        mv "$CONFIG_DIR/.opencode.json.plugin.tmp" "$_omo_cfg"
+        log "pinned oh-my-opencode-slim plugin to the image install path in $(basename "$_omo_cfg") (no runtime npm fetch)"
+      fi
+    else
+      rm -f "$CONFIG_DIR/.opencode.json.plugin.tmp"
+      log "warning: could not pin the oh-my-opencode-slim plugin path in $(basename "$_omo_cfg"); leaving the config as is"
+    fi
+  done
+  unset _omo_cfg
 fi
 
 # --- 4. git identity + SSH key -------------------------------------------
@@ -899,6 +944,19 @@ fi
 OPENCHAMBER_HOST="${OPENCHAMBER_HOST:-0.0.0.0}"
 OPENCHAMBER_PORT="${OPENCHAMBER_PORT:-3000}"
 export OPENCHAMBER_HOST OPENCHAMBER_PORT
+
+# OpenCode's boot refreshes the models.dev catalog; on a firewalled network
+# every attempt stalls on the kernel's ~127s SYN timeout (three attempts with
+# retries ≈ 6 minutes) before falling back to the catalog snapshot bundled
+# with the pinned OpenCode version. The harness couples everything to the
+# image, so use the bundled snapshot: boots stay deterministic and work
+# air-gapped. OpenChamber passes its environment to the managed OpenCode
+# process, so this reaches `opencode serve`. Set HARNESS_MODELS_FETCH=1 to
+# re-enable the live catalog fetch.
+if [ "${HARNESS_MODELS_FETCH:-0}" != "1" ]; then
+  export OPENCODE_DISABLE_MODELS_FETCH=1
+  log "models.dev catalog fetch disabled (bundled snapshot; set HARNESS_MODELS_FETCH=1 to enable)"
+fi
 
 if [ -n "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
   log "UI password authentication is enabled"

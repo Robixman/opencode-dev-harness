@@ -17,8 +17,16 @@
  */
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
-import { chmodSync, existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { dirname, join, resolve } from "node:path"
 import { appendLineSync, ensureDir } from "./config.ts"
 
 const KEY_BYTES = 32
@@ -64,8 +72,10 @@ export class VaultStore {
     this.records = new Map()
     this.decrypted = new Map()
     this.currentId = null
+    this.signature = null
     this.loadKeys(Boolean(options.rotate))
     this.loadRecords()
+    this.signature = this.fileSignature()
   }
 
   get keyId() {
@@ -160,6 +170,29 @@ export class VaultStore {
     }
   }
 
+  fileSignature() {
+    try {
+      const info = statSync(this.vaultPath)
+      return `${info.size}:${info.mtimeMs}`
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Cheap file-based backstop for sibling plugin instances: a token minted and
+   * appended by another instance is only in the file, not in this map. Called
+   * only after an in-memory miss so the hit path stays allocation-free.
+   */
+  refreshFromDiskIfChanged() {
+    const signature = this.fileSignature()
+    if (signature === this.signature) return false
+    this.signature = signature
+    this.records = new Map()
+    this.loadRecords()
+    return true
+  }
+
   decrypt(record) {
     const key = this.keys.get(record.key_id)
     if (!key) return undefined
@@ -191,7 +224,10 @@ export class VaultStore {
   lookup(token) {
     if (typeof token !== "string") return undefined
     if (this.decrypted.has(token)) return this.decrypted.get(token)
-    const list = this.records.get(token)
+    let list = this.records.get(token)
+    if (!list || list.length === 0) {
+      if (this.refreshFromDiskIfChanged()) list = this.records.get(token)
+    }
     if (!list || list.length === 0) return undefined
     for (let index = list.length - 1; index >= 0; index -= 1) {
       const value = this.decrypt(list[index])
@@ -204,7 +240,18 @@ export class VaultStore {
   }
 
   has(token) {
+    if (typeof token !== "string") return false
+    if (this.records.has(token)) return true
+    this.refreshFromDiskIfChanged()
     return this.records.has(token)
+  }
+
+  /** Token keys currently loaded (used to seed the in-memory reverse index). */
+  tokens() {
+    // A sibling plugin instance may have appended since this instance loaded;
+    // labels/holds must see those tokens too.
+    this.refreshFromDiskIfChanged()
+    return [...this.records.keys()]
   }
 
   append(token, value) {
@@ -248,6 +295,26 @@ export class VaultStore {
     this.archiveKey(keyId, next)
     return keyId
   }
+}
+
+/**
+ * Module-level singleton keyed by the resolved vault/key paths. Every plugin
+ * load that shares this module registry then observes the same in-memory map;
+ * the file refresh above stays the correctness backstop across registries.
+ * Only the vault is shared — cache/skip/audit stay per-instance so the restore
+ * server still has exactly one owning instance.
+ */
+const vaultStores = new Map()
+
+export function getVaultStore(stateDir, options = {}) {
+  const vaultPath = options.vaultPath || join(stateDir, "vault.jsonl")
+  const keyFile = options.keyFile || join(stateDir, "vault.key")
+  const key = `${resolve(vaultPath)}|${resolve(keyFile)}`
+  const existing = vaultStores.get(key)
+  if (existing) return existing
+  const store = new VaultStore(stateDir, { ...options, vaultPath, keyFile })
+  vaultStores.set(key, store)
+  return store
 }
 
 export const vaultInternals = Object.freeze({ keyIdFor, normaliseKeyMaterial })

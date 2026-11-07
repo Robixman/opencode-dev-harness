@@ -8,8 +8,10 @@
  *              internal IDs (EMP, OP, SKU, ORDER, BIN, SITE, TENANT)
  *     ner      PERSON / ORGANIZATION names
  *   Pattern precision >= 0.95 and recall >= 0.90 are enforced by default.
- *   PERSON recall is reported and gated at >= 0.60 on the synthetic names;
- *   real NER comes from the sidecar, so that gate is labelled synthetic.
+ *   PERSON/ORGANIZATION recall is a Presidio-NER gate and is enforced only when
+ *   --analyzer-url is supplied. Offline the embedded pattern engine has no NER,
+ *   so the tier is reported as unmeasured instead of scoring a synthetic
+ *   gazetteer against itself. The real NER comes from the sidecar.
  *
  *   The corpus also contains negatives: code identifiers, TYPE_<12hex>
  *   placeholders, allowlisted private IPs (10/172.16/192.168), common-word
@@ -21,7 +23,7 @@
  *     off      returns the text untouched and never calls the analyzer
  *     shadow   audits both seams (session.context + http.request) but returns
  *              the original text
- *     enforce  replaces detections with TYPE_<12 lowercase hex> tokens
+ *     enforce  replaces detections with TYPE_<12 uppercase hex> tokens
  *   A second-chance check tokenises a synthetic leak that bypassed the primary
  *   seam and proves the proxied call still succeeds. An unreachable analyzer
  *   must fail a new prompt in enforce and must not fail in shadow/off.
@@ -148,6 +150,23 @@ const TOKEN_TYPES = {
 
 const SYNTHETIC_PERSONS = ['Jana Kowalska', 'Jürgen Müller', 'Anna Wolf', 'Hans Mueller']
 const SYNTHETIC_ORGS = ['Acme Logistics GmbH', 'Nordic Freight AB']
+
+/** Same entity list the production plugin sends to /analyze. */
+const ANALYZER_ENTITIES = [
+  'EMAIL_ADDRESS',
+  'PHONE_NUMBER',
+  'CREDIT_CARD',
+  'IBAN_CODE',
+  'IP_ADDRESS',
+  'PERSON',
+  'LOCATION',
+  'ORGANIZATION',
+  'EMP',
+  'OP',
+  'SKU',
+  'ORDER',
+  'BIN'
+]
 
 function fail(message) {
   console.error(`pii-eval: ${message}`)
@@ -630,8 +649,10 @@ async function score(detector, cases, meta) {
   let patternTp = 0
   let patternFp = 0
   let patternFn = 0
+  let nerFp = 0
   let personTp = 0
   let personTotal = 0
+  const NER_TYPES = new Set(['PERSON', 'ORGANIZATION', 'LOCATION'])
   const typeStats = new Map()
 
   for (const testCase of cases) {
@@ -642,13 +663,7 @@ async function score(detector, cases, meta) {
       category: testCase.category,
       ipAllowlist: allowlist
     })
-    // NER is sidecar-dependent. The committed corpus names are synthetic, so
-    // the gazetteer reference supplies PERSON/ORGANIZATION offline; with
-    // --analyzer-url the live block checks the real Presidio NER instead.
-    const syntheticNer = referenceDetect(testCase.text, { ipAllowlist: allowlist }).filter(
-      (span) => span.type === 'PERSON' || span.type === 'ORGANIZATION'
-    )
-    const detections = dedupeSpans([...rawDetections, ...syntheticNer]).filter(
+    const detections = dedupeSpans(rawDetections).filter(
       (span) => !(span.type === 'IP_ADDRESS' && ipAllowed(span.value, allowlist))
     )
     const remaining = new Map(expected.map((item) => [item.key, item]))
@@ -662,7 +677,13 @@ async function score(detector, cases, meta) {
         if (item.tier === 'pattern') patternTp += 1
         if (item.type === 'PERSON') personTp += 1
       } else {
-        patternFp += 1
+        // NER false positives are reported separately: the pattern-tier gate
+        // must measure the pattern recognizers, not spaCy's common-word noise.
+        if (NER_TYPES.has(detection.type)) {
+          nerFp += 1
+        } else {
+          patternFp += 1
+        }
         stat.fp += 1
         falsePositives.push({ caseId: testCase.id, type: detection.type, value: detection.value })
       }
@@ -689,6 +710,7 @@ async function score(detector, cases, meta) {
     patternMisses,
     personMisses,
     falsePositives,
+    nerFp,
     typeStats
   }
 }
@@ -761,10 +783,10 @@ async function liveSidecarChecks(url, meta, requireAnalyzer, pluginDir) {
     // (in-container that is /opt/harness/pii-plugin, on the host it is
     // seed/pii-plugin) — never REPO_ROOT-joined, which is wrong when the
     // eval runs from a copied fixture dir.
-    const pluginDir =
+    const pluginRoot =
       pluginDir || path.join(REPO_ROOT, 'seed', 'pii-plugin')
-    const clientUrl = pathToFileURL(join(pluginDir, 'analyze-client.ts')).href
-    const patternsUrl = pathToFileURL(join(pluginDir, 'patterns.ts')).href
+    const clientUrl = pathToFileURL(path.join(pluginRoot, 'analyze-client.ts')).href
+    const patternsUrl = pathToFileURL(path.join(pluginRoot, 'patterns.ts')).href
     const pluginClient = await import(clientUrl)
     const pluginPatterns = await import(patternsUrl)
     if (typeof pluginClient.analyze !== 'function') fail('plugin analyze() not importable for contract replay')
@@ -919,15 +941,39 @@ async function main() {
     if (patternEngine.status === 'ok') external = patternEngine
   }
   const detector = await makeDetector(external)
-  console.log(`detector: ${detector.label}`)
+  let analyzerFailed = false
+  const scoredDetector = analyzerUrl
+    ? {
+        label: `${detector.label} + analyzer ${analyzerUrl}`,
+        detect: async (text, opts) => {
+          let analyzerSpans = []
+          try {
+            analyzerSpans = normalizeExternal(
+              await sidecarAnalyze(analyzerUrl, text, ANALYZER_ENTITIES),
+              text
+            )
+          } catch (error) {
+            analyzerFailed = true
+            if (requireAnalyzer) fail(`analyzer scoring failed: ${error.message}`)
+          }
+          return dedupeSpans([...(await detector.detect(text, opts)), ...analyzerSpans])
+        }
+      }
+    : detector
+  console.log(`detector: ${scoredDetector.label}`)
   if (external.status === 'missing') {
     console.log('note: the image detector is absent; the reference recognizer scores the corpus')
   } else if (external.status !== 'ok') {
     console.log(`note: detector is ${external.status}; the reference recognizer scores the corpus`)
   }
 
-  const result = await score(detector, cases, meta)
+  const result = await score(scoredDetector, cases, meta)
   const { pattern, person } = result
+  // PERSON/ORGANIZATION recall is a Presidio-NER gate. The embedded pattern
+  // engine has no NER, so without an analyzer the tier is reported as
+  // unmeasured instead of scoring a synthetic gazetteer against itself.
+  const nerMeasured = Boolean(analyzerUrl) && !analyzerFailed
+  const analyzerError = Boolean(analyzerUrl) && analyzerFailed
 
   console.log('')
   console.log('PATTERN TIER (email/phone/card/IBAN/IP/secret/internal IDs)')
@@ -935,8 +981,16 @@ async function main() {
   console.log(`  precision=${fixed(pattern.precision)} recall=${fixed(pattern.recall)}`)
 
   console.log('')
-  console.log('NER TIER (PERSON/ORGANIZATION; synthetic names only)')
-  console.log(`  PERSON TP=${person.tp} total=${person.total} recall=${percent(person.recall)}`)
+  console.log('NER TIER (PERSON/ORGANIZATION)')
+  if (nerMeasured) {
+    console.log(`  PERSON TP=${person.tp} total=${person.total} recall=${percent(person.recall)}`)
+    console.log(`  NER false positives=${result.nerFp} (reported separately; not in the pattern gate)`)
+  } else if (analyzerError) {
+    console.log('  FAIL: analyzer scoring failed mid-run; NER gate was not measured')
+  } else {
+    console.log('  SKIP: --analyzer-url is required to score real Presidio NER;')
+    console.log('        the embedded pattern engine has no PERSON/ORGANIZATION recognizers')
+  }
 
   const types = [...result.typeStats.entries()].sort((left, right) => left[0].localeCompare(right[0]))
   console.log('')
@@ -960,9 +1014,9 @@ async function main() {
       console.log(`  - ${item.caseId}: ${item.type} ${JSON.stringify(item.value)}`)
     }
   }
-  if (result.personMisses.length > 0) {
+  if (result.personMisses.length > 0 && nerMeasured) {
     console.log('')
-    console.log('PERSON MISSES (synthetic; real NER comes from the sidecar)')
+    console.log('PERSON MISSES (real analyzer)')
     for (const item of result.personMisses.slice(0, 20)) console.log(`  - ${item.caseId}: ${JSON.stringify(item.value)}`)
   }
 
@@ -977,8 +1031,11 @@ async function main() {
   if (pattern.recall < thresholds.patternRecall) {
     failures.push(`pattern recall ${fixed(pattern.recall)} < ${thresholds.patternRecall}`)
   }
-  if (person.recall < thresholds.personRecall) {
-    failures.push(`PERSON recall ${fixed(person.recall)} < ${thresholds.personRecall} (synthetic gate)`)
+  if (nerMeasured && person.recall < thresholds.personRecall) {
+    failures.push(`PERSON recall ${fixed(person.recall)} < ${thresholds.personRecall} (real NER)`)
+  }
+  if (analyzerError) {
+    failures.push('analyzer scoring failed; NER gate was not measured')
   }
 
   console.log('')
@@ -987,8 +1044,10 @@ async function main() {
   } else {
     console.log(
       `PASS: pattern precision ${fixed(pattern.precision)} >= ${thresholds.patternPrecision}, ` +
-        `recall ${fixed(pattern.recall)} >= ${thresholds.patternRecall}, ` +
-        `PERSON recall ${fixed(person.recall)} >= ${thresholds.personRecall}`
+        `recall ${fixed(pattern.recall)} >= ${thresholds.patternRecall}` +
+        (nerMeasured
+          ? `, PERSON recall ${fixed(person.recall)} >= ${thresholds.personRecall}`
+          : '; PERSON/ORG recall not measured offline (run with --analyzer-url)')
     )
   }
 

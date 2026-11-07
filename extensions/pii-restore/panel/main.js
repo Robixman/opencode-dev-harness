@@ -8,8 +8,10 @@
  * Lookup-only: the panel sends token strings and gets raw values back. There
  * is no list/enumerate UI and no enforcement UI here.
  *
- * What you see here is a restore VIEW. The host chat transcript keeps the
- * redacted text; nothing on this page writes back to it.
+ * What you see here is a restore VIEW. It never writes to the host chat
+ * transcript; since HARNESS_PII_RESTORE_OUTPUT is on by default, model output
+ * is already restored before it is persisted and this view is a recovery path
+ * for older transcripts or tokens the plugin could not resolve.
  *
  * No persistence of raw values beyond the view: resolved values live in
  * memory only, Clear drops them, and the page never stores them (no storage
@@ -23,8 +25,11 @@
   var REQUEST_TIMEOUT_MS = 20000;
   var BUILD = '0.1.0';
 
-  // Redaction tokens look like TYPE_<12 lowercase hex> (e.g. EMAIL_9f2ac41bd07e).
-  var TOKEN_RE = /\b[A-Z][A-Z0-9]*_[0-9a-f]{12}\b/g;
+  // Minted tokens: uppercase TYPE (underscores allowed) + '_' + 12 uppercase
+  // hex (e.g. EMAIL_9F2AC41BD07E, CREDIT_CARD_ABCDEF123456). The plugin never
+  // mints lowercase hex, and legacy digits-only placeholders (EMP_00123) have
+  // no vault entry, so they stay unscanned.
+  var TOKEN_RE = /\b[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{12}\b/g;
   // Markers the redactor emits instead of a token: deliberately unrestorable.
   var BLOCKED_RE = /\[(IP_BLOCKED|SECRET_BLOCKED)\]/g;
   var MAX_TOKENS_PER_CALL = 200;
@@ -289,7 +294,15 @@
         var message = parsed && typeof parsed.error === 'string' ? parsed.error : '';
         throw { code: 'RESTORE_HTTP_' + (status || 'UNKNOWN'), status: status, message: message };
       }
-      var values = parsed.values && typeof parsed.values === 'object' ? parsed.values : {};
+      var restored =
+        parsed.restored && typeof parsed.restored === 'object' && !Array.isArray(parsed.restored)
+          ? parsed.restored
+          : null;
+      var proposed =
+        parsed.values && typeof parsed.values === 'object' && !Array.isArray(parsed.values)
+          ? parsed.values
+          : null;
+      var values = restored || proposed || {};
       var unknown = Array.isArray(parsed.unknown) ? parsed.unknown.filter(function (t) { return typeof t === 'string'; }) : [];
       var blocked = Array.isArray(parsed.blocked) ? parsed.blocked.filter(function (t) { return typeof t === 'string'; }) : [];
       // Anything the service did not map counts as unknown, so every token
@@ -380,7 +393,7 @@
   function buildRestoredFragment(text, values, unknownMap, blockedMap) {
     var frag = document.createDocumentFragment();
     var cursor = 0;
-    var pattern = /\b[A-Z][A-Z0-9]*_[0-9a-f]{12}\b|\[(IP_BLOCKED|SECRET_BLOCKED)\]/g;
+    var pattern = /\b[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{12}\b|\[(IP_BLOCKED|SECRET_BLOCKED)\]/g;
     var m;
     while ((m = pattern.exec(text)) !== null) {
       if (m.index > cursor) {
@@ -412,7 +425,7 @@
 
   // Plain-text twin of the rendered view, for the Copy button.
   function buildRestoredText(text, values) {
-    return text.replace(/\b[A-Z][A-Z0-9]*_[0-9a-f]{12}\b/g, function (hit) {
+    return text.replace(/\b[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{12}\b/g, function (hit) {
       return Object.prototype.hasOwnProperty.call(values, hit) ? String(values[hit]) : hit;
     });
   }
@@ -572,7 +585,7 @@
 
     var flag = el('div', 'view-flag');
     flag.appendChild(el('strong', null, 'Restore view.'));
-    var flagNote = el('span', null, 'The host transcript stays redacted. What you resolve here never writes back.');
+    var flagNote = el('span', null, 'The host transcript is never modified here. What you resolve stays in this view.');
     flag.appendChild(flagNote);
     wrap.appendChild(flag);
 

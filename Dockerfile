@@ -114,11 +114,16 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
         echo "WARNING: unsupported OMO_SLIM_PRESET=${OMO_SLIM_PRESET}; seed keeps ${INSTALL_PRESET}" >&2; \
       fi; \
     fi \
- && if [ -f /opt/harness/seed/opencode/opencode.json ]; then \
+ && for _seed_cfg in /opt/harness/seed/opencode/opencode.json /opt/harness/seed/opencode/opencode.jsonc; do \
+       if [ -f "$_seed_cfg" ]; then \
        SMALL_PROVIDER="${HARNESS_SMALL_MODEL%%/*}"; SMALL_NAME="${HARNESS_SMALL_MODEL#*/}"; \
-      jq --arg provider "$SMALL_PROVIDER" --arg model "$SMALL_NAME" --arg variant "$HARNESS_SMALL_MODEL_VARIANT" '.autoupdate = false | .agents.title.model = {providerID: $provider, model: $model, variant: $variant}' /opt/harness/seed/opencode/opencode.json >/tmp/seed-opencode.json \
-      && mv /tmp/seed-opencode.json /opt/harness/seed/opencode/opencode.json; \
-    fi \
+      jq --arg provider "$SMALL_PROVIDER" --arg model "$SMALL_NAME" --arg variant "$HARNESS_SMALL_MODEL_VARIANT" \
+         --arg omo /usr/local/lib/node_modules/oh-my-opencode-slim \
+         '.autoupdate = false | .agents.title.model = {providerID: $provider, model: $model, variant: $variant} | (if has("plugin") then .plugin |= map(if . == "oh-my-opencode-slim" then $omo else . end) else . end) | (if has("plugins") then .plugins |= map(if . == "oh-my-opencode-slim" then $omo elif (type == "object" and .package == "oh-my-opencode-slim") then (.package = $omo) else . end) else . end)' \
+            "$_seed_cfg" >/tmp/seed-opencode.json \
+         && mv /tmp/seed-opencode.json "$_seed_cfg"; \
+       fi; \
+     done; unset _seed_cfg \
  && rm -rf /opt/harness/install-home /opt/harness/seed/opencode/*.bak /opt/harness/seed/opencode/.*write-lock \
  && chown -R harness:harness /opt/harness
 
