@@ -695,7 +695,7 @@ async function sidecarAnalyze(url, text, entities) {
   const response = await fetch(`${url.replace(/\/$/, '')}/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, entities }),
+    body: JSON.stringify({ text, language: 'en', entities }),
     signal: AbortSignal.timeout(10000)
   })
   if (!response.ok) throw new Error(`analyzer HTTP ${response.status}`)
@@ -727,7 +727,7 @@ async function liveSidecarChecks(url, meta, requireAnalyzer) {
   let nerSpans = []
   try {
     patternSpans = normalizeExternal(
-      await sidecarAnalyze(url, patternCase.text, ['EMAIL_ADDRESS', 'PHONE_NUMBER', 'EMPLOYEE_ID', 'SKU', 'PERSON']),
+      await sidecarAnalyze(url, patternCase.text, ['EMAIL_ADDRESS', 'PHONE_NUMBER', 'EMP', 'SKU', 'PERSON']),
       patternCase.text
     )
     nerSpans = normalizeExternal(
