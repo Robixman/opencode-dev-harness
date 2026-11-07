@@ -3,7 +3,8 @@
 Review date: 2026-11-07. Scope: the shipped PII stack in this working tree versus
 the original plan
 `data/home/.config/openchamber/projects/path_L3dvcmtzcGFjZS9vcGVuY29kZS1kZXYtaGFybmVzcw/plans/1794054698633-presidio-pii-redaction-model-bound-context-only-raw-ui.md`.
-Deepwork pass: `presidio-plan-review` (oracle gate attempt 1).
+Deepwork pass: `presidio-plan-review`. Oracle gates: attempt 1 (plan met
+with documented deviations) and attempt 2 (accept with known issues).
 
 ## Verdict
 
