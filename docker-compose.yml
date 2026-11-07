@@ -43,6 +43,33 @@ services:
       # where `gpt-6-luna` came from.
       HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
       HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+      # PII redaction (model-bound context only; the UI transcript stays raw).
+      # enforce = fail closed when the primary seam cannot analyze; shadow =
+      # detect + audit but send raw; off = bypass. The second-chance body scan
+      # tokenizes and never blocks, so it has no separate mode switch.
+      HARNESS_PII_MODE: ${HARNESS_PII_MODE:-enforce}
+      # Secret HMAC key for deterministic TYPE_<hex> tokens. Generate with
+      # `openssl rand -hex 32`; changing it re-tokenizes (old tokens stop
+      # resolving through /restore). Required when mode is enforce.
+      HARNESS_PII_TOKEN_KEY: ${HARNESS_PII_TOKEN_KEY:-}
+      # Secret shared with the loopback /restore endpoint and the UI panel.
+      # Generate with `openssl rand -hex 32`; required in enforce mode so the
+      # entrypoint does not refuse to start.
+      HARNESS_PII_RESTORE_SECRET: ${HARNESS_PII_RESTORE_SECRET:-}
+      HARNESS_PII_RESTORE_PORT: ${HARNESS_PII_RESTORE_PORT:-7331}
+      # Detection sidecar, reachable only on the Compose network.
+      HARNESS_PII_ANALYZER_URL: ${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}
+      # Comma-separated analyzer entity list. Presidio names for the predefined
+      # recognizers, plus the internal IDs from docker/pii-recognizers.yaml.
+      # URLs and private IPs are not in this list: URLs are kept, and the
+      # plugin replaces only public IPs with [IP_BLOCKED].
+      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,ORGANIZATION,EMP,OP,SKU,ORDER,BIN}
+      # Per-request analyzer timeout (ms). lg NER needs a generous margin.
+      HARNESS_PII_TIMEOUT_MS: ${HARNESS_PII_TIMEOUT_MS:-8000}
+      # IPs kept verbatim instead of [IP_BLOCKED] (loopback/private/local).
+      HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
+      # 0 keeps the second-chance layer strict; 1 lets a degraded pass through.
+      HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
       TZ: ${TZ:-UTC}
       HARNESS_WORKSPACE_DIR: /workspace
       # Optional: address used in pairing links/QR codes when the auto-detected
@@ -56,6 +83,8 @@ services:
       # Live preset-switcher extension sources, overriding the copy baked into
       # the image so edits take effect on the next container start.
       - ./extensions/preset-switcher:/opt/harness/extensions/preset-switcher:ro
+      - ./extensions/pii-restore:/opt/harness/extensions/pii-restore:ro
+      - ./seed/pii-plugin:/opt/harness/pii-plugin:ro
     working_dir: /workspace
     healthcheck:
       test:
@@ -69,3 +98,58 @@ services:
       start_period: 60s
     restart: unless-stopped
     stop_grace_period: 20s
+
+  # Presidio analyzer sidecar (detection only; token minting stays in the
+  # harness plugin). Internal-only: no published ports, reachable as
+  # http://pii-analyzer:3000 from the harness service on the default network.
+  # The image pins the upstream analyzer release tag and bakes en_core_web_lg,
+  # so it starts without a model download and needs no outbound network.
+  pii-analyzer:
+    build:
+      context: .
+      dockerfile: docker/pii-analyzer.Dockerfile
+      args:
+        # Presidio analyzer release / source ref. Bump deliberately with the
+        # plugin's policy version and re-run the fixture eval.
+        PRESIDIO_REF: ${PRESIDIO_REF:-2.2.366}
+    image: ai-harness-pii-analyzer:${HARNESS_IMAGE_TAG:-0.0.1}
+    container_name: ${HARNESS_PII_CONTAINER_NAME:-ai-harness-pii-analyzer}
+    init: true
+    # Detection is stateless; the listener needs no writable filesystem.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No `ports` on purpose: the analyzer must never be reachable from the
+    # host, only from other Compose services.
+    expose:
+      - "3000"
+    environment:
+      PORT: "3000"
+      WORKERS: "1"
+      # WARNING keeps per-request metadata out of the logs. The service never
+      # logs request or entity text at any level; never enable debug logging.
+      LOG_LEVEL: ${PII_ANALYZER_LOG_LEVEL:-WARNING}
+      # Explicit config contract (also baked into the image):
+      NLP_CONF_FILE: /app/presidio_analyzer/conf/harness_nlp.yaml
+      RECOGNIZER_REGISTRY_CONF_FILE: /app/presidio_analyzer/conf/harness_recognizers.yaml
+      ANALYZER_CONF_FILE: /app/presidio_analyzer/conf/default_analyzer.yaml
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:3000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # en_core_web_lg load is slow on a cold CPU; give it room before failing.
+      start_period: 60s
+    mem_limit: 2g
+    mem_reservation: 512m
+    pids_limit: 256
+    restart: unless-stopped
+    stop_grace_period: 10s

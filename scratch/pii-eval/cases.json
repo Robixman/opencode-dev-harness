@@ -1,0 +1,167 @@
+{
+  "fixture_version": "pii-eval-2026-11-07",
+  "synthetic_only": true,
+  "description": "Synthetic-only labels for the Presidio PII redaction gate. pattern = deterministic recognizers (email/phone/card/IBAN/public IP/secret/internal IDs); ner = PERSON/ORG names expected from the sidecar. Negatives must produce zero detections. Tokens are TYPE_<12 hex>; identifiers use reserved .example domains and fake values only.",
+  "thresholds": {
+    "pattern_precision": 0.95,
+    "pattern_recall": 0.9,
+    "person_recall": 0.6
+  },
+  "allowlists": {
+    "private_ips": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "127.0.0.0/8",
+      "169.254.0.0/16",
+      "host.docker.internal",
+      "localhost"
+    ]
+  },
+  "cases": [
+    {
+      "id": "pattern-contact-row",
+      "category": "pattern",
+      "text": "2026-11-04T06:12:00Z site=SITE-WRO-01 tenant=TENANT-ACME emp=EMP-0042 op=op_17 sku=SKU-12345 bin=L-07 delta=-3 by=Jana Kowalska email: jana.kowalska@acme-logistics.example phone=+48 601 234 567",
+      "expected": [
+        {"type": "SITE", "value": "SITE-WRO-01", "tier": "pattern"},
+        {"type": "TENANT", "value": "TENANT-ACME", "tier": "pattern"},
+        {"type": "EMPLOYEE_ID", "value": "EMP-0042", "tier": "pattern"},
+        {"type": "EMPLOYEE_ID", "value": "op_17", "tier": "pattern"},
+        {"type": "SKU", "value": "SKU-12345", "tier": "pattern"},
+        {"type": "BIN", "value": "L-07", "tier": "pattern"},
+        {"type": "EMAIL", "value": "jana.kowalska@acme-logistics.example", "tier": "pattern"},
+        {"type": "PHONE", "value": "+48 601 234 567", "tier": "pattern"},
+        {"type": "PERSON", "value": "Jana Kowalska", "tier": "ner"}
+      ]
+    },
+    {
+      "id": "pattern-card-iban-public-ip",
+      "category": "pattern",
+      "text": "payment card 4111 1111 1111 1111 iban PL61 1090 1014 0000 0712 1981 2874 public ip 203.0.113.42",
+      "expected": [
+        {"type": "CREDIT_CARD", "value": "4111 1111 1111 1111", "tier": "pattern"},
+        {"type": "IBAN", "value": "PL61 1090 1014 0000 0712 1981 2874", "tier": "pattern"},
+        {"type": "IP_ADDRESS", "value": "203.0.113.42", "tier": "pattern"}
+      ]
+    },
+    {
+      "id": "pattern-secret-and-order",
+      "category": "pattern",
+      "text": "order=ORDER-2026-0042 token AKIAIOSFODNN7EXAMPLE and ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+      "expected": [
+        {"type": "ORDER", "value": "ORDER-2026-0042", "tier": "pattern"},
+        {"type": "SECRET", "value": "AKIAIOSFODNN7EXAMPLE", "tier": "pattern"},
+        {"type": "SECRET", "value": "ghp_16C7e42F292c6912E7710c838347Ae178B4a", "tier": "pattern"}
+      ]
+    },
+    {
+      "id": "pattern-de-contact",
+      "category": "pattern",
+      "text": "Hans Mueller phone=+49 151 2345 6789 email hans.mueller@nordic-freight.example",
+      "expected": [
+        {"type": "PHONE", "value": "+49 151 2345 6789", "tier": "pattern"},
+        {"type": "EMAIL", "value": "hans.mueller@nordic-freight.example", "tier": "pattern"},
+        {"type": "PERSON", "value": "Hans Mueller", "tier": "ner"}
+      ]
+    },
+    {
+      "id": "pattern-partner-sku",
+      "category": "pattern",
+      "text": "partner sku ACME-SKU-9911 bin L-12 site SITE-BER-02 tenant TENANT-NORDIC",
+      "expected": [
+        {"type": "SKU", "value": "ACME-SKU-9911", "tier": "pattern"},
+        {"type": "BIN", "value": "L-12", "tier": "pattern"},
+        {"type": "SITE", "value": "SITE-BER-02", "tier": "pattern"},
+        {"type": "TENANT", "value": "TENANT-NORDIC", "tier": "pattern"}
+      ]
+    },
+    {
+      "id": "ner-person-org",
+      "category": "ner",
+      "text": "Exception raised by Anna Wolf at Acme Logistics GmbH; Nordic Freight AB replied.",
+      "expected": [
+        {"type": "PERSON", "value": "Anna Wolf", "tier": "ner"},
+        {"type": "ORGANIZATION", "value": "Acme Logistics GmbH", "tier": "ner"},
+        {"type": "ORGANIZATION", "value": "Nordic Freight AB", "tier": "ner"}
+      ]
+    },
+    {
+      "id": "ner-umlaut-person",
+      "category": "ner",
+      "text": "Jürgen Müller reported a damaged pallet on the night shift.",
+      "expected": [
+        {"type": "PERSON", "value": "Jürgen Müller", "tier": "ner"}
+      ]
+    },
+    {
+      "id": "ner-two-people",
+      "category": "ner",
+      "text": "Jana Kowalska and Hans Mueller reviewed the cycle count together.",
+      "expected": [
+        {"type": "PERSON", "value": "Jana Kowalska", "tier": "ner"},
+        {"type": "PERSON", "value": "Hans Mueller", "tier": "ner"}
+      ]
+    },
+    {
+      "id": "negative-code-identifiers",
+      "category": "negative",
+      "text": "const customerEmail = user.email; ORDER_ID, SKU_LENGTH, PHONE_NUMBER, IP_ADDRESS, PERSON_NAME",
+      "expected": []
+    },
+    {
+      "id": "negative-existing-tokens",
+      "category": "negative",
+      "text": "EMAIL_A1B2C3D4E5F6 PERSON_0123456789AB SKU_FFFFFFFFFFFF PHONE_000000000000 CREDIT_CARD_ABCDEF123456 EMP_001",
+      "expected": []
+    },
+    {
+      "id": "negative-private-ips",
+      "category": "negative",
+      "text": "hosts 10.1.2.3 192.168.1.20 172.16.5.9 127.0.0.1 host.docker.internal localhost and allowlist 10.0.0.0/8 192.168.0.0/16",
+      "expected": []
+    },
+    {
+      "id": "negative-common-word-names",
+      "category": "negative",
+      "text": "the wolf crossed the aisle, mark the bin, rose from the shelf, and will call later.",
+      "expected": []
+    },
+    {
+      "id": "negative-dates-times-counts",
+      "category": "negative",
+      "text": "at 14:00 on 2026-11-04 delta -3 count 120 version 2.2.5 ticket #42 row 12",
+      "expected": []
+    },
+    {
+      "id": "negative-invalid-card",
+      "category": "negative",
+      "text": "not a card: 1234567890123456 and not a phone: 2026 11 04",
+      "expected": []
+    },
+    {
+      "id": "negative-email-word",
+      "category": "negative",
+      "text": "contact support at example dot com; no address in this line.",
+      "expected": []
+    },
+    {
+      "id": "negative-id-substrings",
+      "category": "negative",
+      "text": "EMPLOYEE_ID_LOOKUP OP_CODE BIN_SIZE SITE_NAME TENANT_TABLE ORDER_BY",
+      "expected": []
+    },
+    {
+      "id": "negative-short-numbers",
+      "category": "negative",
+      "text": "count=7 units=120 sku_quantity=3 bin_count=12 site_count=4",
+      "expected": []
+    },
+    {
+      "id": "negative-query-code",
+      "category": "negative",
+      "text": "SELECT order_id, employee_id, sku_code FROM adjustments WHERE bin_code = ? LIMIT 20;",
+      "expected": []
+    }
+  ]
+}

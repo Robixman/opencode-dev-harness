@@ -291,6 +291,22 @@ credentials. Treat it like a shell account.
 - `./data/home` holds provider tokens (`auth.json`) and UI auth; keep it out of
   version control and backups you share.
 
+## PII redaction (Plan-B sketch)
+
+Model-provider-bound context is redacted; the OpenChamber UI keeps showing raw
+text. A Presidio analyzer sidecar (`pii-analyzer`, internal-only port 3000)
+detects spans; the no-build `seed/pii-plugin` replaces them in the
+`session.context` request copy with deterministic `TYPE_+12hex` HMAC tokens
+(one global `HARNESS_PII_TOKEN_KEY`). A second-chance `http.request` layer
+tokenizes anything the primary seam missed — it never blocks. Mappings live in
+an AES-256-GCM vault journal (`~/.local/share/pii-plugin/`, mode 0600);
+`/restore` on loopback `:7331` (shared-secret header) backs the `pii-restore`
+rail panel's restored view. `HARNESS_PII_MODE=enforce` (default, primary
+fail-closed) / `shadow` (audit both seams, replace neither) / `off`.
+Public IPs are blocked (`[IP_BLOCKED]`), private ranges allowlisted, URLs kept.
+Synthetic fixtures only: `node scratch/pii-eval/eval.mjs`. Full image build +
+live verify owed on a Docker host.
+
 ## Troubleshooting
 
 | Symptom | Fix |

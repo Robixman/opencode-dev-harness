@@ -80,6 +80,423 @@ if [ -d "$SEED_DIR" ]; then
     || log "warning: some seed files could not be copied"
 fi
 
+# --- 3a. PII redaction: model-bound context only, raw UI ------------------
+# The plugin redacts the *copy* of the transcript that is bound for the model
+# and tokenises the outbound http.request body; the OpenChamber UI transcript
+# is never mutated and /restore maps tokens back for the panel. Registration is
+# re-applied on every start, like the preset switcher, so a config-volume reset
+# or a UI edit cannot silently disable redaction.
+#
+# Runtime contract (compose forwards these; secrets never enter the config
+# file or a log line):
+#   HARNESS_PII_MODE                 enforce|shadow|off      (default enforce)
+#   HARNESS_PII_ANALYZER_URL         Presidio sidecar base   (default http://pii-analyzer:3000)
+#   HARNESS_PII_ENTITIES             comma-separated entity list
+#   HARNESS_PII_TIMEOUT_MS           analyzer timeout        (default 8000)
+#   HARNESS_PII_IP_ALLOWLIST         comma-separated IPs/CIDRs/hosts kept as-is
+#   HARNESS_PII_DEGRADE_SECOND_CHANCE 0 keeps the body seam strict (default);
+#                                    1 lets a degraded second chance pass
+#   HARNESS_PII_TOKEN_KEY            HMAC key for TYPE_<12hex> tokens
+#   HARNESS_PII_RESTORE_SECRET       per-install loopback restore secret
+#
+# OpenChamber owns and rewrites its own opencode.managed.json on every start;
+# the plugin therefore lives in the user's global opencode.json, a layer
+# OpenChamber never rewrites. OpenCode unions plugins across layers, so the
+# managed file's own plugin list cannot drop this entry.
+PII_PLUGIN_DIR="/opt/harness/pii-plugin"
+# OpenCode 2 loads configured local plugins as directories, resolved through
+# package.json. Accept either emitted entry (the build ships index.ts for Bun;
+# an older image may ship index.js).
+PII_PLUGIN_ENTRY="$PII_PLUGIN_DIR/index.js"
+if [ -f "$PII_PLUGIN_DIR/index.ts" ]; then
+  PII_PLUGIN_ENTRY="$PII_PLUGIN_DIR/index.ts"
+fi
+PII_CONFIG="$CONFIG_DIR/opencode.json"
+PII_MODE="${HARNESS_PII_MODE:-enforce}"
+PII_ANALYZER_URL="${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}"
+PII_ENTITIES="${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,ORGANIZATION,EMP,OP,SKU,ORDER,BIN}"
+PII_TIMEOUT_MS="${HARNESS_PII_TIMEOUT_MS:-8000}"
+PII_IP_ALLOWLIST="${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}"
+PII_DEGRADE_SECOND_CHANCE="${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}"
+PII_RESTORE_PORT="${HARNESS_PII_RESTORE_PORT:-7331}"
+PII_HEARTBEAT="${HARNESS_PII_HEARTBEAT:-$XDG_STATE_HOME/harness/pii-plugin.heartbeat}"
+PII_READY="${HARNESS_PII_READY:-$XDG_STATE_HOME/harness/pii-plugin.ready}"
+PII_TOKEN_KEY="${HARNESS_PII_TOKEN_KEY:-${HARNESS_PII_HMAC_KEY:-}}"
+PII_RESTORE_SECRET="${HARNESS_PII_RESTORE_SECRET:-}"
+
+pii_log() { printf '[harness][pii] %s\n' "$*"; }
+
+pii_nonempty() {
+  [ -n "$(printf '%s' "${1:-}" | tr -d '[:space:]')" ]
+}
+
+pii_write_ready() {
+  if ! printf 'ready %s mode=%s analyzer=%s timeout_ms=%s token_key=%s restore_secret=%s\n' \
+       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PII_MODE" "$PII_ANALYZER_URL" \
+       "$PII_TIMEOUT_MS" \
+       "$(pii_nonempty "$PII_TOKEN_KEY" && printf present || printf absent)" \
+       "$(pii_nonempty "$PII_RESTORE_SECRET" && printf present || printf absent)" \
+       >"$PII_READY"; then
+    pii_log "cannot write readiness marker $PII_READY; refusing to start"
+    exit 1
+  fi
+  chmod 600 "$PII_READY" 2>/dev/null || true
+}
+
+# Merge (never replace) the plugin entry. The object form is rewritten in
+# place, so a mid-run UI edit is reverted on the next start while every
+# unrelated plugin and key survives. A string entry from an older config is
+# upgraded to the object form.
+pii_register_plugin() {
+  PII_CONFIG_CHANGED=0
+  if ! command -v jq >/dev/null 2>&1; then
+    pii_log "jq is unavailable; cannot register the plugin"
+    return 1
+  fi
+  if [ ! -f "$PII_CONFIG" ]; then
+    if ! (umask 077; printf '{}\n' >"$PII_CONFIG"); then
+      pii_log "cannot create $PII_CONFIG"
+      return 1
+    fi
+  fi
+
+  entities_json="$(printf '%s' "$PII_ENTITIES" \
+    | jq -R 'split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))')" \
+    || entities_json='[]'
+  ip_json="$(printf '%s' "$PII_IP_ALLOWLIST" \
+    | jq -R 'split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))')" \
+    || ip_json='[]'
+
+  if ! jq --arg pkg "$PII_PLUGIN_DIR" --arg entry "$PII_PLUGIN_ENTRY" \
+       --arg mode "$PII_MODE" --arg url "$PII_ANALYZER_URL" \
+       --argjson timeout "$PII_TIMEOUT_MS" --argjson entities "$entities_json" \
+       --argjson ips "$ip_json" --argjson degrade "$PII_DEGRADE_BOOL" \
+       --arg beat "$PII_HEARTBEAT" --argjson restorePort "$PII_RESTORE_PORT" '
+         .plugins = (if (.plugins | type) == "array" then .plugins else [] end)
+         | .plugins = (
+             .plugins
+             | map(
+                 if (type == "string") and (. == $pkg or . == $entry) then
+                   {
+                     package: $pkg,
+                     options: {
+                       failClosed: true,
+                       mode: $mode,
+                       analyzer: {url: $url, timeoutMs: $timeout},
+                       analyzerUrl: $url,
+                       timeoutMs: $timeout,
+                       entities: $entities,
+                       ipAllowlist: $ips,
+                       degradeSecondChance: $degrade,
+                       heartbeatPath: $beat,
+                       restore: {host: "127.0.0.1", port: $restorePort}
+                     }
+                   }
+                 elif (type == "object") and ((.package // "") == $pkg or (.package // "") == $entry) then
+                   .package = $pkg
+                   | .options = ((.options // {}) + {
+                       failClosed: true,
+                       mode: $mode,
+                       analyzer: (((.options // {}).analyzer // {}) + {url: $url, timeoutMs: $timeout}),
+                       analyzerUrl: $url,
+                       timeoutMs: $timeout,
+                       entities: $entities,
+                       ipAllowlist: $ips,
+                       degradeSecondChance: $degrade,
+                       heartbeatPath: $beat,
+                       restore: (((.options // {}).restore // {}) + {host: "127.0.0.1", port: $restorePort})
+                     })
+                 else . end
+               )
+           )
+         | if ([.plugins[] | if type == "string" then . else (.package // "") end] | index($pkg)) then .
+           else .plugins += [{
+             package: $pkg,
+             options: {
+               failClosed: true,
+               mode: $mode,
+               analyzer: {url: $url, timeoutMs: $timeout},
+               analyzerUrl: $url,
+               timeoutMs: $timeout,
+               entities: $entities,
+               ipAllowlist: $ips,
+               degradeSecondChance: $degrade,
+               heartbeatPath: $beat,
+               restore: {host: "127.0.0.1", port: $restorePort}
+             }
+           }]
+           end
+       ' "$PII_CONFIG" >"$PII_CONFIG.pii.tmp" 2>/dev/null; then
+    pii_log "could not merge the plugin entry into $PII_CONFIG"
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 1
+  fi
+  if cmp -s "$PII_CONFIG.pii.tmp" "$PII_CONFIG" 2>/dev/null; then
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 0
+  fi
+  if ! mv "$PII_CONFIG.pii.tmp" "$PII_CONFIG"; then
+    pii_log "could not replace $PII_CONFIG"
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 1
+  fi
+  chmod 600 "$PII_CONFIG" 2>/dev/null || true
+  PII_CONFIG_CHANGED=1
+  return 0
+}
+
+pii_unregister_plugin() {
+  PII_CONFIG_CHANGED=0
+  if ! command -v jq >/dev/null 2>&1 || [ ! -f "$PII_CONFIG" ]; then
+    return 0
+  fi
+  if ! jq --arg pkg "$PII_PLUGIN_DIR" --arg entry "$PII_PLUGIN_ENTRY" '
+        .plugins = (if (.plugins | type) == "array" then .plugins else [] end)
+        | .plugins = [
+            .plugins[]
+            | select((if type == "string" then . else (.package // "") end) != $pkg)
+            | select((if type == "string" then . else (.package // "") end) != $entry)
+          ]
+      ' "$PII_CONFIG" >"$PII_CONFIG.pii.tmp" 2>/dev/null; then
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 0
+  fi
+  if cmp -s "$PII_CONFIG.pii.tmp" "$PII_CONFIG" 2>/dev/null; then
+    rm -f "$PII_CONFIG.pii.tmp"
+    return 0
+  fi
+  if mv "$PII_CONFIG.pii.tmp" "$PII_CONFIG"; then
+    chmod 600 "$PII_CONFIG" 2>/dev/null || true
+    PII_CONFIG_CHANGED=1
+  else
+    rm -f "$PII_CONFIG.pii.tmp"
+  fi
+  return 0
+}
+
+case "$PII_MODE" in
+  enforce|shadow|off) ;;
+  *)
+    pii_log "invalid HARNESS_PII_MODE='$PII_MODE' (expected enforce, shadow or off)"
+    exit 1
+    ;;
+esac
+case "$PII_TIMEOUT_MS" in
+  ''|*[!0-9]*)
+    pii_log "invalid HARNESS_PII_TIMEOUT_MS='$PII_TIMEOUT_MS' (expected a positive integer)"
+    exit 1
+    ;;
+esac
+if [ "$PII_TIMEOUT_MS" -le 0 ]; then
+  pii_log "invalid HARNESS_PII_TIMEOUT_MS='$PII_TIMEOUT_MS' (expected a positive integer)"
+  exit 1
+fi
+case "$PII_RESTORE_PORT" in
+  ''|*[!0-9]*)
+    pii_log "invalid HARNESS_PII_RESTORE_PORT='$PII_RESTORE_PORT' (expected a positive integer)"
+    exit 1
+    ;;
+esac
+case "$PII_DEGRADE_SECOND_CHANCE" in
+  1|true|TRUE|yes|YES|on|ON)
+    PII_DEGRADE_SECOND_CHANCE=1
+    PII_DEGRADE_BOOL=true
+    ;;
+  0|false|FALSE|no|NO|off|OFF|'')
+    PII_DEGRADE_SECOND_CHANCE=0
+    PII_DEGRADE_BOOL=false
+    ;;
+  *)
+    pii_log "invalid HARNESS_PII_DEGRADE_SECOND_CHANCE='$PII_DEGRADE_SECOND_CHANCE' (expected 0 or 1)"
+    exit 1
+    ;;
+esac
+if [ "$PII_MODE" != "off" ]; then
+  case "$PII_ANALYZER_URL" in
+    http://?*|https://?*) ;;
+    *)
+      pii_log "HARNESS_PII_MODE=$PII_MODE requires HARNESS_PII_ANALYZER_URL (http:// or https://); refusing to start"
+      exit 1
+      ;;
+  esac
+fi
+
+# Export the effective values: the plugin reads the environment as a fallback
+# when a UI edit removes an option. Key material stays in the environment, not
+# in opencode.json, so a config export cannot leak it.
+export HARNESS_PII_MODE="$PII_MODE"
+export HARNESS_PII_ANALYZER_URL="$PII_ANALYZER_URL"
+export HARNESS_PII_ENTITIES="$PII_ENTITIES"
+export HARNESS_PII_TIMEOUT_MS="$PII_TIMEOUT_MS"
+export HARNESS_PII_IP_ALLOWLIST="$PII_IP_ALLOWLIST"
+export HARNESS_PII_DEGRADE_SECOND_CHANCE="$PII_DEGRADE_SECOND_CHANCE"
+export HARNESS_PII_RESTORE_PORT="$PII_RESTORE_PORT"
+export HARNESS_PII_HEARTBEAT="$PII_HEARTBEAT"
+export HARNESS_PII_READY="$PII_READY"
+if pii_nonempty "$PII_TOKEN_KEY"; then
+  export HARNESS_PII_TOKEN_KEY="$PII_TOKEN_KEY"
+fi
+if pii_nonempty "$PII_RESTORE_SECRET"; then
+  export HARNESS_PII_RESTORE_SECRET="$PII_RESTORE_SECRET"
+fi
+
+mkdir -p "$(dirname "$PII_HEARTBEAT")" "$(dirname "$PII_READY")" 2>/dev/null || {
+  pii_log "cannot create the PII state directory; refusing to start"
+  exit 1
+}
+
+if [ "$PII_MODE" = "off" ]; then
+  pii_unregister_plugin
+  pii_write_ready
+  pii_log "PII redaction disabled (mode=off)"
+else
+  # Fail closed on missing key material in enforce mode: without a stable token
+  # key the plugin cannot mint deterministic tokens, and without the restore
+  # secret the panel cannot re-identify. Shadow still audits with absent keys.
+  if [ "$PII_MODE" = "enforce" ]; then
+    if ! pii_nonempty "$PII_TOKEN_KEY"; then
+      pii_log "HARNESS_PII_TOKEN_KEY (or HARNESS_PII_HMAC_KEY) is required in enforce mode; refusing to start"
+      exit 1
+    fi
+    if ! pii_nonempty "$PII_RESTORE_SECRET"; then
+      pii_log "HARNESS_PII_RESTORE_SECRET is required in enforce mode; refusing to start"
+      exit 1
+    fi
+  elif [ "$PII_MODE" = "shadow" ]; then
+    if ! pii_nonempty "$PII_TOKEN_KEY" || ! pii_nonempty "$PII_RESTORE_SECRET"; then
+      pii_log "warning: shadow mode without token/restore key; audit records may not be correlatable"
+    fi
+  fi
+
+  if [ ! -f "$PII_PLUGIN_ENTRY" ] || [ ! -r "$PII_PLUGIN_ENTRY" ] \
+     || [ ! -f "$PII_PLUGIN_DIR/package.json" ]; then
+    if [ "$PII_MODE" = "enforce" ]; then
+      pii_log "plugin entry/package.json under $PII_PLUGIN_DIR is missing or unreadable; refusing to start"
+      exit 1
+    fi
+    pii_log "warning: plugin entry/package.json under $PII_PLUGIN_DIR is missing; shadow audit cannot run"
+  else
+    if ! pii_register_plugin; then
+      pii_log "cannot register the PII plugin; refusing to start"
+      exit 1
+    fi
+  fi
+  pii_write_ready
+  pii_log "plugin registered (mode=$PII_MODE, analyzer=$PII_ANALYZER_URL, timeout=${PII_TIMEOUT_MS}ms, second_chance=$PII_DEGRADE_BOOL)"
+fi
+
+# Folder-install the PII Restore extension. The panel cannot reach the plugin
+# loopback directly; the extension service forwards only exact tokens and never
+# stores transcript text. Like the preset switcher, this is a background
+# fail-open job: a missing UI password or an older OpenChamber should not stop
+# redaction, which is enforced by the plugin.
+pii_restore_log() { printf '[harness][pii-restore] %s\n' "$*"; }
+
+pii_restore_main() {
+  PII_RESTORE_ID="pii-restore"
+  PII_RESTORE_DIR="/opt/harness/extensions/pii-restore"
+
+  if [ "$PII_MODE" = "off" ]; then
+    pii_restore_log "PII mode is off; skipping extension install"
+    return 0
+  fi
+  if [ ! -d "$PII_RESTORE_DIR" ]; then
+    pii_restore_log "extension folder $PII_RESTORE_DIR is missing; skipping"
+    return 0
+  fi
+  if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
+    pii_restore_log "OPENCHAMBER_UI_PASSWORD is empty; skipping extension install"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    pii_restore_log "curl/jq unavailable; skipping extension install"
+    return 0
+  fi
+
+  base="http://127.0.0.1:${OPENCHAMBER_PORT:-3000}"
+
+  tries=0
+  healthy=0
+  while [ "$tries" -lt 60 ]; do
+    if curl -fsS --max-time 2 "$base/health" 2>/dev/null | grep -qi 'ok'; then
+      healthy=1
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 2
+  done
+  if [ "$healthy" != "1" ]; then
+    pii_restore_log "server not healthy after 120s; skipping extension install"
+    return 0
+  fi
+
+  cookie_jar=$(mktemp "${TMPDIR:-/tmp}/oc-pii-restore.XXXXXX") || {
+    pii_restore_log "could not create cookie jar; skipping extension install"
+    return 0
+  }
+  chmod 600 "$cookie_jar" 2>/dev/null || true
+  trap 'rm -f "$cookie_jar"' 0 1 2 15
+
+  if ! pr_login_json=$(jq -n --arg password "$OPENCHAMBER_UI_PASSWORD" '{password:$password}' 2>/dev/null) \
+     || ! printf '%s' "$pr_login_json" | curl -fsS --max-time 10 -c "$cookie_jar" \
+          -H 'Content-Type: application/json' --data-binary @- \
+          "$base/auth/session" >/dev/null 2>&1; then
+    pii_restore_log "UI login failed; install PII Restore from Settings -> Extensions"
+    return 0
+  fi
+
+  guests_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || guests_json=""
+  if [ -z "$guests_json" ]; then
+    pii_restore_log "could not list extensions; leaving install to Settings -> Extensions"
+  elif printf '%s' "$guests_json" | jq -e --arg id "$PII_RESTORE_ID" \
+       '.guests[]? | select(.id == $id)' >/dev/null 2>&1; then
+    pii_restore_log "extension already installed"
+  else
+    pr_install_json=$(jq -n --arg path "$PII_RESTORE_DIR" '{path:$path}' \
+      | curl -sS --max-time 30 -b "$cookie_jar" -H 'Content-Type: application/json' \
+          --data-binary @- "$base/api/guests" 2>/dev/null) || pr_install_json=""
+    if printf '%s' "$pr_install_json" | jq -e --arg id "$PII_RESTORE_ID" \
+         '.guest.id == $id' >/dev/null 2>&1; then
+      pii_restore_log "installed $PII_RESTORE_DIR"
+    else
+      pii_restore_log "folder install failed; install PII Restore from Settings -> Extensions"
+    fi
+  fi
+
+  # Approve exactly what the manifest requests; a partial list is refused.
+  guests_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || guests_json=""
+  pr_row=$(printf '%s' "$guests_json" | jq -c --arg id "$PII_RESTORE_ID" \
+    '.guests[]? | select(.id == $id)' 2>/dev/null) || pr_row=""
+  if [ -z "$pr_row" ] || [ "$pr_row" = "null" ]; then
+    pii_restore_log "extension not listed; approve it in Settings -> Extensions"
+  elif printf '%s' "$pr_row" | jq -e \
+       '((.capabilities.requested // []) | length) > 0
+        and (((.capabilities.granted // []) | sort) == ((.capabilities.requested // []) | sort))' \
+       >/dev/null 2>&1; then
+    pii_restore_log "capabilities already granted"
+  else
+    pr_requested=$(printf '%s' "$pr_row" | jq -c '.capabilities.requested // []' 2>/dev/null) || pr_requested="[]"
+    if [ "$pr_requested" = "[]" ]; then
+      pii_restore_log "manifest requests no capabilities"
+    else
+      pr_grant_json=$(jq -n --argjson granted "$pr_requested" '{granted:$granted}') || pr_grant_json=""
+      if [ -n "$pr_grant_json" ] \
+         && printf '%s' "$pr_grant_json" | curl -fsS --max-time 10 -b "$cookie_jar" \
+              -X PUT -H 'Content-Type: application/json' --data-binary @- \
+              "$base/api/guests/$PII_RESTORE_ID/capabilities" >/dev/null 2>&1; then
+        pii_restore_log "granted capabilities: $pr_requested"
+      else
+        pii_restore_log "capability approval failed; approve the extension in Settings -> Extensions"
+      fi
+    fi
+  fi
+
+  if [ "$PII_MODE" = "enforce" ] && ! pii_nonempty "$PII_RESTORE_SECRET"; then
+    pii_restore_log "restore secret absent; the panel forwarder will fail closed"
+  fi
+  return 0
+}
+
 # --- 3b. small model default (session titles + background tasks) -----------
 # HARNESS_SMALL_MODEL/HARNESS_SMALL_MODEL_VARIANT (compose/.env) pin the model
 # OpenChamber + OpenCode use for session titles. Without them OpenChamber falls
@@ -491,5 +908,10 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # Fail-open: register the preset-switcher extension and reload OpenCode when
 # its panel asks to apply a preset.
 ( preset_switcher_main ) &
+
+# Fail-open: folder-install the PII Restore panel. Redaction itself is enforced
+# synchronously above by the plugin registration and stays fail-closed; this
+# job only adds the UI affordance for mapping tokens back.
+( pii_restore_main ) &
 
 exec openchamber serve --host "$OPENCHAMBER_HOST" --port "$OPENCHAMBER_PORT" --foreground

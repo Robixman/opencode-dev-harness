@@ -1,0 +1,225 @@
+/**
+ * Environment and key-material loading for the harness PII plugin.
+ *
+ * Everything in this module is dependency-free apart from Node builtins, so it
+ * can run both under the OpenCode host (Bun) and under `node` for the self-test.
+ */
+
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeSync,
+} from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+
+export const DEFAULT_ANALYZER_URL = "http://pii-analyzer:3000"
+export const DEFAULT_TIMEOUT_MS = 8000
+export const DEFAULT_RESTORE_PORT = 7331
+export const DEFAULT_POLICY_VERSION = "pii-v1"
+export const DEFAULT_SCOPE = "global"
+
+/**
+ * Entity names sent to Presidio's /analyze. Secrets and internal ID patterns are
+ * handled by the in-plugin engine instead of Presidio.
+ */
+export const DEFAULT_ENTITIES = Object.freeze([
+  "EMAIL_ADDRESS",
+  "PHONE_NUMBER",
+  "CREDIT_CARD",
+  "IBAN_CODE",
+  "PERSON",
+  "LOCATION",
+  "ORGANIZATION",
+  "IP_ADDRESS",
+])
+
+function envValue(env, name) {
+  const value = env ? env[name] : undefined
+  return typeof value === "string" ? value : undefined
+}
+
+function truthy(value) {
+  if (value === undefined) return false
+  return /^(1|true|yes|on)$/i.test(String(value).trim())
+}
+
+function positiveInt(value, fallback) {
+  const parsed = Number.parseInt(String(value ?? ""), 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+function portNumber(value, fallback) {
+  const parsed = Number.parseInt(String(value ?? ""), 10)
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : fallback
+}
+
+export function parseMode(raw) {
+  const value = String(raw ?? "").trim().toLowerCase()
+  if (value === "off") return "off"
+  if (value === "shadow") return "shadow"
+  return "enforce"
+}
+
+export function parseEntities(raw) {
+  if (raw === undefined || String(raw).trim() === "") return [...DEFAULT_ENTITIES]
+  const entities = String(raw)
+    .split(/[,\s]+/)
+    .map((item) => item.trim().toUpperCase())
+    .filter(Boolean)
+  return entities.length > 0 ? [...new Set(entities)] : [...DEFAULT_ENTITIES]
+}
+
+/**
+ * Resolve the complete plugin configuration once at load time. `mode` is part of
+ * `policyVersion`, so caches and audit entries cannot silently mix modes.
+ */
+export function loadConfig(env = process.env) {
+  const mode = parseMode(envValue(env, "HARNESS_PII_MODE"))
+  const stateDir =
+    envValue(env, "HARNESS_PII_STATE_DIR") ||
+    join(homedir(), ".local", "share", "pii-plugin")
+  const rawPolicy = envValue(env, "HARNESS_PII_POLICY_VERSION") || DEFAULT_POLICY_VERSION
+  const analyzerUrl =
+    envValue(env, "HARNESS_PII_ANALYZER_URL") || DEFAULT_ANALYZER_URL
+  return Object.freeze({
+    mode,
+    analyzerUrl,
+    timeoutMs: positiveInt(envValue(env, "HARNESS_PII_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS),
+    entities: parseEntities(envValue(env, "HARNESS_PII_ENTITIES")),
+    ipAllowlist: String(envValue(env, "HARNESS_PII_IP_ALLOWLIST") ?? "")
+      .split(/[,\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean),
+    stateDir,
+    vaultPath: join(stateDir, "vault.jsonl"),
+    auditPath: join(stateDir, "audit.jsonl"),
+    scope: envValue(env, "HARNESS_PII_SCOPE") || DEFAULT_SCOPE,
+    policyVersion: `${rawPolicy}:${mode}`,
+    cacheSize: positiveInt(envValue(env, "HARNESS_PII_CACHE_SIZE"), 1500),
+    analyzeMaxChars: positiveInt(envValue(env, "HARNESS_PII_ANALYZE_MAX_CHARS"), 50000),
+    degradeSecondChance: truthy(envValue(env, "HARNESS_PII_DEGRADE_SECOND_CHANCE")),
+    rotateVaultKey: truthy(envValue(env, "HARNESS_PII_VAULT_ROTATE")),
+    restoreEnabled: !/^(0|false|no|off)$/i.test(
+      String(envValue(env, "HARNESS_PII_RESTORE_ENABLED") ?? "true").trim(),
+    ),
+    restoreHost: "127.0.0.1",
+    restorePort: portNumber(envValue(env, "HARNESS_PII_RESTORE_PORT"), DEFAULT_RESTORE_PORT),
+    vaultKeyFile: envValue(env, "HARNESS_PII_VAULT_KEY_FILE"),
+  })
+}
+
+export function ensureDir(dir, mode = 0o700) {
+  if (!dir || dir === "." || dir === "..") return
+  mkdirSync(dir, { recursive: true, mode })
+  try {
+    chmodSync(dir, mode)
+  } catch {
+    // Best effort: some bind mounts do not allow chmod.
+  }
+}
+
+function secureWriteFile(path, data) {
+  const fd = openSync(path, "wx", 0o600)
+  try {
+    writeSync(fd, data)
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Best effort.
+  }
+}
+
+/**
+ * Effective token key material, hashed to 32 bytes.
+ *
+ * Preference: HARNESS_PII_TOKEN_KEY (the documented global harness key). When it
+ * is absent, a per-install 32-byte key is persisted at <stateDir>/token.key with
+ * mode 0600 so the plugin still boots and stays deterministic across restarts.
+ */
+export function loadTokenKey(config, env = process.env) {
+  const configured = envValue(env, "HARNESS_PII_TOKEN_KEY")
+  if (configured && configured.trim() !== "") {
+    return createHash("sha256").update(configured.trim(), "utf8").digest()
+  }
+  ensureDir(config.stateDir)
+  const file = join(config.stateDir, "token.key")
+  if (existsSync(file)) {
+    return createHash("sha256").update(readFileSync(file)).digest()
+  }
+  const material = randomBytes(32)
+  try {
+    secureWriteFile(file, material)
+  } catch (error) {
+    if (error && error.code === "EEXIST") {
+      return createHash("sha256").update(readFileSync(file)).digest()
+    }
+    throw error
+  }
+  return createHash("sha256").update(material).digest()
+}
+
+/**
+ * Shared secret for the loopback restore endpoint. Either explicitly configured
+ * (HARNESS_PII_RESTORE_SECRET) or derived from the harness token key, so every
+ * plugin process for this install computes the same value.
+ */
+export function deriveRestoreSecret(tokenKey, env = process.env) {
+  const configured = envValue(env, "HARNESS_PII_RESTORE_SECRET")
+  if (configured && configured.trim() !== "") return configured.trim()
+  return createHmac("sha256", tokenKey)
+    .update("harness-pii-restore:v1", "utf8")
+    .digest("hex")
+}
+
+function endsWithNewline(path) {
+  try {
+    if (statSync(path).size === 0) return true
+    const fd = openSync(path, "r")
+    try {
+      const last = Buffer.alloc(1)
+      readSync(fd, last, 0, 1, statSync(path).size - 1)
+      return last[0] === 0x0a
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return true
+  }
+}
+
+export function appendLineSync(path, line) {
+  ensureDir(dirname(path))
+  // If a previous append was torn without its newline, seal it into its own
+  // (loader-skipped) line instead of concatenating the next record onto it.
+  const prefix = existsSync(path) && !endsWithNewline(path) ? "\n" : ""
+  const fd = openSync(path, "a", 0o600)
+  try {
+    writeSync(fd, `${prefix}${line}\n`)
+    try {
+      // fsync per append: a torn tail must be detectable, and a mapping must be
+      // durable before the corresponding audit entry is written.
+      fsyncSync(fd)
+    } catch {
+      // fsync is best effort on exotic filesystems; the write already happened.
+    }
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Best effort.
+  }
+}

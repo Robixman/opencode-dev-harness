@@ -1,0 +1,492 @@
+/**
+ * Deterministic token minting, value normalisation, placeholder pass-through,
+ * URL protection and the IP allowlist.
+ *
+ * Token format: TYPE_ + first 12 hex characters of
+ *   HMAC-SHA256(key, scope + "\\0" + type + "\\0" + normalised)
+ *
+ * The 12-hex (48-bit) width is deliberate: enough collision resistance for an
+ * install-sized mapping journal while staying short enough for prompts.
+ */
+
+import { createHmac } from "node:crypto"
+
+const TOKEN_HEX_LENGTH = 12
+
+/** Tokens minted by this plugin. */
+const TOKEN_PATTERN =
+  /[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{8,16}/g
+/** Legacy/phase-0 sequence placeholders; never re-minted. */
+const SEQUENCE_PATTERN =
+  /(?:EMP|EMAIL|SKU|BIN|ORDER|SITE|TENANT|PHONE|SHIFT|CREDIT_CARD|IBAN|PERSON|LOCATION|ORG|IP|SSN|SECRET)_[0-9]{3,}/g
+/** Fixed block markers produced by this plugin (and policy documents). */
+const MARKER_PATTERN =
+  /\[(?:[A-Z][A-Z0-9_]*_BLOCKED|[A-Z][A-Z0-9_]*_REDACTED)\]/g
+
+const PLACEHOLDER_ANCHORED =
+  /^(?:[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{8,16}|(?:EMP|EMAIL|SKU|BIN|ORDER|SITE|TENANT|PHONE|SHIFT|CREDIT_CARD|IBAN|PERSON|LOCATION|ORG|IP|SSN|SECRET)_[0-9]{3,}|\[(?:[A-Z][A-Z0-9_]*_BLOCKED|[A-Z][A-Z0-9_]*_REDACTED)\])$/
+
+const URL_PATTERN =
+  /\b(?:https?|ftp|wss?):\/\/[^\s<>"'`]+|\bmailto:[^\s<>"'`]+/gi
+
+const TYPE_ALIASES = new Map(
+  Object.entries({
+    EMAIL: "EMAIL",
+    EMAIL_ADDRESS: "EMAIL",
+    EMAILADDRESS: "EMAIL",
+    MAIL: "EMAIL",
+    PHONE: "PHONE",
+    PHONE_NUMBER: "PHONE",
+    PHONENUMBER: "PHONE",
+    TELEPHONE: "PHONE",
+    TEL: "PHONE",
+    CREDIT_CARD: "CREDIT_CARD",
+    CREDITCARD: "CREDIT_CARD",
+    CARD: "CREDIT_CARD",
+    IBAN: "IBAN",
+    IBAN_CODE: "IBAN",
+    IBANCODE: "IBAN",
+    IP: "IP_ADDRESS",
+    IP_ADDRESS: "IP_ADDRESS",
+    IPADDRESS: "IP_ADDRESS",
+    IPV4: "IP_ADDRESS",
+    IPV6: "IP_ADDRESS",
+    PERSON: "PERSON",
+    NAME: "PERSON",
+    PERSON_NAME: "PERSON",
+    EMPLOYEE_NAME: "PERSON",
+    LOCATION: "LOCATION",
+    GPE: "LOCATION",
+    ORGANIZATION: "ORG",
+    ORGANISATION: "ORG",
+    ORG: "ORG",
+    SECRET: "SECRET",
+    API_KEY: "SECRET",
+    APIKEY: "SECRET",
+    CREDENTIAL: "SECRET",
+    PASSWORD: "SECRET",
+    URL: "URL",
+    URI: "URL",
+    US_SSN: "US_SSN",
+    SSN: "US_SSN",
+    US_PASSPORT: "US_PASSPORT",
+    MEDICAL_LICENSE: "MEDICAL_LICENSE",
+    EMPLOYEE_ID: "EMPLOYEE_ID",
+    EMPLOYEEID: "EMPLOYEE_ID",
+    EMP_ID: "EMPLOYEE_ID",
+    EMP: "EMPLOYEE_ID",
+    OPERATOR: "EMPLOYEE_ID",
+    OPERATOR_ID: "EMPLOYEE_ID",
+    OPERATOR_REF: "EMPLOYEE_ID",
+    OP: "EMPLOYEE_ID",
+    STAFF: "EMPLOYEE_ID",
+    STAFF_ID: "EMPLOYEE_ID",
+    SKU: "SKU",
+    PRODUCT_SKU: "SKU",
+    PARTNER_SKU: "SKU",
+    SKU_ID: "SKU",
+    BIN: "BIN",
+    BIN_ID: "BIN",
+    SHELF: "BIN",
+    LOCKER: "BIN",
+    BAG: "BIN",
+    ORDER: "ORDER",
+    ORDER_ID: "ORDER",
+    ORDER_REF: "ORDER",
+    ORDER_REFERENCE: "ORDER",
+    PO: "ORDER",
+    SITE: "SITE",
+    SITE_ID: "SITE",
+    TENANT: "TENANT",
+    TENANT_ID: "TENANT",
+    SHIFT: "SHIFT",
+    SHIFT_TIME: "SHIFT",
+    SHIFTTIME: "SHIFT",
+  }),
+)
+
+const TYPE_PRIORITY = new Map(
+  Object.entries({
+    SECRET: 100,
+    EMAIL: 90,
+    CREDIT_CARD: 80,
+    IBAN: 75,
+    US_SSN: 74,
+    US_PASSPORT: 73,
+    MEDICAL_LICENSE: 72,
+    IP_ADDRESS: 70,
+    PERSON: 60,
+    LOCATION: 55,
+    ORG: 55,
+    PHONE: 50,
+    EMPLOYEE_ID: 45,
+    SKU: 45,
+    ORDER: 45,
+    SITE: 45,
+    TENANT: 45,
+    SHIFT: 45,
+    BIN: 45,
+  }),
+)
+
+const TOKEN_PREFIX = new Map(
+  Object.entries({
+    EMAIL: "EMAIL",
+    PHONE: "PHONE",
+    CREDIT_CARD: "CREDIT_CARD",
+    IBAN: "IBAN",
+    IP_ADDRESS: "IP",
+    PERSON: "PERSON",
+    LOCATION: "LOCATION",
+    ORG: "ORG",
+    SECRET: "SECRET",
+    US_SSN: "SSN",
+    US_PASSPORT: "PASSPORT",
+    MEDICAL_LICENSE: "MEDICAL",
+    EMPLOYEE_ID: "EMP",
+    SKU: "SKU",
+    BIN: "BIN",
+    ORDER: "ORDER",
+    SITE: "SITE",
+    TENANT: "TENANT",
+    SHIFT: "SHIFT",
+    URL: "URL",
+  }),
+)
+
+export function canonicalEntityType(raw) {
+  if (raw === undefined || raw === null) return "PII"
+  const key = String(raw).trim().toUpperCase().replace(/[-\s]+/g, "_")
+  if (key === "") return "PII"
+  return TYPE_ALIASES.get(key) || key
+}
+
+export function tokenPrefixFor(type) {
+  const canonical = canonicalEntityType(type)
+  const mapped = TOKEN_PREFIX.get(canonical)
+  if (mapped) return mapped
+  const sanitised = canonical.replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")
+  return sanitised === "" ? "PII" : sanitised
+}
+
+function comparedNormalised(type, raw) {
+  const value = String(raw ?? "")
+    .replace(/\u00a0/g, " ")
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+  if (value === "") return ""
+  switch (canonicalEntityType(type)) {
+    case "EMAIL":
+      return value.toLowerCase()
+    case "PHONE": {
+      const hadPlus = value.trimStart().startsWith("+")
+      const digits = value.replace(/\D/g, "")
+      return `${hadPlus ? "+" : ""}${digits}`
+    }
+    case "PERSON":
+    case "LOCATION":
+    case "ORG":
+      return value.toLowerCase()
+    case "CREDIT_CARD":
+      return value.replace(/[\s-]+/g, "")
+    case "IBAN":
+      return value.replace(/\s+/g, "").toUpperCase()
+    case "IP_ADDRESS":
+      return value.replace(/^\[|\]$/g, "").toLowerCase()
+    case "SECRET":
+      // Secrets are always blocked, never minted. Keep the value opaque.
+      return value
+    default:
+      return value.toUpperCase()
+  }
+}
+
+export function normaliseValue(type, raw) {
+  return comparedNormalised(type, raw)
+}
+
+export function createTokenService({ key, scope = "global" }) {
+  if (!key || key.length < 16) {
+    throw new Error("harness-pii: token key material is missing or too short")
+  }
+  const scopeValue = String(scope ?? "global")
+  const tokenFor = (type, raw) => {
+    const trimmed = String(raw ?? "").trim()
+    if (trimmed === "" || isPlaceholder(trimmed)) return trimmed
+    const canonical = canonicalEntityType(type)
+    if (canonical === "SECRET" || canonical === "URL") return trimmed
+    const normalised = comparedNormalised(canonical, trimmed)
+    const digest = createHmac("sha256", key)
+      .update(`${scopeValue}\u0000${canonical}\u0000${normalised}`, "utf8")
+      .digest("hex")
+    return `${tokenPrefixFor(canonical)}_${digest
+      .slice(0, TOKEN_HEX_LENGTH)
+      .toUpperCase()}`
+  }
+  const valueHmac = (type, raw) => {
+    const canonical = canonicalEntityType(type)
+    const normalised = comparedNormalised(canonical, raw)
+    return createHmac("sha256", key)
+      .update(`audit\u0000${scopeValue}\u0000${canonical}\u0000${normalised}`, "utf8")
+      .digest("hex")
+  }
+  return Object.freeze({ key, scope: scopeValue, tokenFor, valueHmac })
+}
+
+export function isPlaceholder(value) {
+  return PLACEHOLDER_ANCHORED.test(String(value ?? "").trim())
+}
+
+export function extractTokens(text) {
+  const found = new Set()
+  const input = String(text ?? "")
+  for (const pattern of [TOKEN_PATTERN, SEQUENCE_PATTERN]) {
+    pattern.lastIndex = 0
+    let match
+    while ((match = pattern.exec(input)) !== null) {
+      found.add(match[0])
+      if (match.index === pattern.lastIndex) pattern.lastIndex += 1
+    }
+  }
+  return [...found]
+}
+
+function trimUrlRange(text, start, end) {
+  let stop = end
+  while (stop > start && /[.,;:!?]/.test(text[stop - 1])) stop -= 1
+  // Drop a trailing closing bracket only when the URL does not contain the
+  // matching opening bracket itself.
+  while (stop > start && /[)\]}]/.test(text[stop - 1])) {
+    const char = text[stop - 1]
+    const open = char === ")" ? "(" : char === "]" ? "[" : "{"
+    const openCount = text.slice(start, stop - 1).split(open).length - 1
+    const closeCount = text.slice(start, stop - 1).split(char).length - 1
+    if (closeCount >= openCount) stop -= 1
+    else break
+  }
+  return [start, stop]
+}
+
+export function urlRanges(text) {
+  const input = String(text ?? "")
+  const ranges = []
+  URL_PATTERN.lastIndex = 0
+  let match
+  while ((match = URL_PATTERN.exec(input)) !== null) {
+    const [start, end] = trimUrlRange(input, match.index, match.index + match[0].length)
+    if (end > start) ranges.push([start, end])
+    if (match.index === URL_PATTERN.lastIndex) URL_PATTERN.lastIndex += 1
+  }
+  return ranges
+}
+
+export function placeholderRanges(text) {
+  const input = String(text ?? "")
+  const ranges = []
+  for (const pattern of [TOKEN_PATTERN, SEQUENCE_PATTERN, MARKER_PATTERN]) {
+    pattern.lastIndex = 0
+    let match
+    while ((match = pattern.exec(input)) !== null) {
+      ranges.push([match.index, match.index + match[0].length])
+      if (match.index === pattern.lastIndex) pattern.lastIndex += 1
+    }
+  }
+  return ranges
+}
+
+export function protectedRanges(text) {
+  return [...urlRanges(text), ...placeholderRanges(text)].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+}
+
+function overlaps(ranges, start, end) {
+  for (const [from, to] of ranges) {
+    if (start < to && end > from) return true
+  }
+  return false
+}
+
+export function parseIpv4(value) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(value ?? ""))
+  if (!match) return null
+  const parts = match.slice(1).map((item) => Number(item))
+  if (parts.some((item) => !Number.isFinite(item) || item < 0 || item > 255)) return null
+  return parts
+}
+
+function isAllowlistedIpv4(parts) {
+  const [a, b] = parts
+  if (a === 0) return true // unspecified / "this network"
+  if (a === 127) return true // loopback 127/8
+  if (a === 10) return true // private 10/8
+  if (a === 172 && b >= 16 && b <= 31) return true // private 172.16/12
+  if (a === 192 && b === 168) return true // private 192.168/16
+  if (a === 169 && b === 254) return true // link-local 169.254/16
+  return false
+}
+
+export function isIpAddress(value) {
+  const text = String(value ?? "").trim().replace(/^\[|\]$/g, "")
+  if (parseIpv4(text)) return true
+  return (
+    text === "::" ||
+    text === "::1" ||
+    /^(?:fc|fd)[0-9a-f]{2}:/i.test(text) ||
+    /^fe[89ab][0-9a-f]:/i.test(text) ||
+    /^(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$/i.test(text) ||
+    /^(?:[0-9a-f]{1,4}:){1,7}:$/i.test(text) ||
+    /^:(?::[0-9a-f]{1,4}){1,7}$/i.test(text) ||
+    /^(?:[0-9a-f]{1,4}:){1,7}(?::[0-9a-f]{1,4}){1,7}$/i.test(text) ||
+    /^(?:[0-9a-f]{1,4}:){1,7}[0-9a-f]{1,4}$/i.test(text)
+  )
+}
+
+function matchesIpv4Cidr(value, entry) {
+  const slash = entry.indexOf("/")
+  if (slash <= 0 || !entry.slice(0, slash).includes(".")) return false
+  const network = parseIpv4(entry.slice(0, slash))
+  const prefix = Number(entry.slice(slash + 1))
+  const address = parseIpv4(value)
+  if (!network || !address || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false
+  const toInt = (parts) =>
+    ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+  return (toInt(address) & mask) === (toInt(network) & mask)
+}
+
+function matchesAllowlistEntry(value, entryRaw) {
+  const entry = String(entryRaw ?? "").trim().toLowerCase()
+  if (entry === "") return false
+  if (entry === value) return true
+  if (entry.includes("/")) {
+    if (matchesIpv4Cidr(value, entry)) return true
+    if (entry === "::1/128" && value === "::1") return true
+    if (entry === "fc00::/7" && /^(?:fc|fd)[0-9a-f]{2}:/i.test(value)) return true
+    if (entry === "fe80::/10" && /^fe[89ab][0-9a-f]:/i.test(value)) return true
+    return false
+  }
+  // Hostname entries (host.docker.internal, localhost).
+  return /^[a-z0-9.-]+$/.test(entry) && entry === value
+}
+
+export function isAllowlistedIp(value, extraEntries = []) {
+  let text = String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/%.+$/, "")
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(text)
+  if (bracketed) text = bracketed[1]
+  if (text === "localhost" || text === "host.docker.internal") return true
+  // Strip a trailing port only from IPv4 / hostname forms; an unbracketed IPv6
+  // address ends in a group, not in a port.
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(text)) text = text.replace(/:\d+$/, "")
+  else if (/^[a-z0-9.-]+:\d+$/.test(text) && text.split(":").length === 2) text = text.replace(/:\d+$/, "")
+  if (text.startsWith("::ffff:")) text = text.slice("::ffff:".length)
+  for (const entry of extraEntries ?? []) {
+    if (matchesAllowlistEntry(text, entry)) return true
+  }
+  const ipv4 = parseIpv4(text)
+  if (ipv4) return isAllowlistedIpv4(ipv4)
+  if (text === "::" || text === "::1") return true
+  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(text)) return true // fc00::/7 unique-local
+  if (/^fe[89ab][0-9a-f]:/i.test(text)) return true // link-local, kept like 169.254/16
+  return false
+}
+
+function priorityOf(type) {
+  return TYPE_PRIORITY.get(canonicalEntityType(type)) ?? 30
+}
+
+function normaliseSpan(text, span) {
+  if (!span || typeof span !== "object") return null
+  let start = Number(span.start)
+  let end = Number(span.end)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null
+  if (start < 0 || end > text.length || end <= start) return null
+  while (start < end && /\s/.test(text[start])) start += 1
+  while (end > start && /\s/.test(text[end - 1])) end -= 1
+  if (end <= start) return null
+  return {
+    start,
+    end,
+    raw: text.slice(start, end),
+    type: canonicalEntityType(span.type ?? span.entity_type ?? span.entity ?? span.type),
+    rule: String(span.rule ?? span.recognizer ?? span.pattern ?? "pattern"),
+    score: Number.isFinite(Number(span.score)) ? Number(span.score) : 0.5,
+  }
+}
+
+/**
+ * Apply merged spans to text. Already-tokenised values, URLs and block markers
+ * are protected from every matcher, so re-redaction is stable.
+ */
+export function applyRedactions(text, spans, tokenService, options = {}) {
+  const input = String(text ?? "")
+  const placeholders = options.placeholderRanges ?? placeholderRanges(input)
+  const urls = options.urlRanges ?? urlRanges(input)
+  const candidates = []
+  for (const item of spans ?? []) {
+    const span = normaliseSpan(input, item)
+    if (!span) continue
+    if (isPlaceholder(span.raw)) continue
+    // URLs are never tokenised, but a secret embedded in a URL query is still a
+    // secret incident: allow SECRET spans through the URL guard.
+    if (overlaps(placeholders, span.start, span.end)) continue
+    if (span.type !== "SECRET" && overlaps(urls, span.start, span.end)) continue
+    if (span.type === "URL") continue
+    candidates.push(span)
+  }
+  candidates.sort(
+    (a, b) =>
+      priorityOf(b.type) - priorityOf(a.type) ||
+      b.end - b.start - (a.end - a.start) ||
+      a.start - b.start,
+  )
+  const accepted = []
+  for (const candidate of candidates) {
+    if (accepted.some((item) => candidate.start < item.end && candidate.end > item.start)) continue
+    accepted.push(candidate)
+  }
+  accepted.sort((a, b) => b.start - a.start)
+  let output = input
+  const decisions = []
+  for (const span of accepted) {
+    let replacement = null
+    let token = null
+    let decision = "keep"
+    if (span.type === "SECRET") {
+      replacement = "[SECRET_BLOCKED]"
+      decision = "block"
+    } else if (span.type === "IP_ADDRESS" || span.type === "IP") {
+      if (isAllowlistedIp(span.raw, options.ipAllowlist)) {
+        decision = "keep"
+        replacement = null
+      } else {
+        replacement = "[IP_BLOCKED]"
+        decision = "block"
+      }
+    } else {
+      token = tokenService.tokenFor(span.type, span.raw)
+      if (token !== span.raw) {
+        replacement = token
+        decision = "tokenize"
+      }
+    }
+    if (replacement !== null && replacement !== span.raw) {
+      output = `${output.slice(0, span.start)}${replacement}${output.slice(span.end)}`
+    }
+    decisions.push({
+      entity_type: span.type,
+      token,
+      decision,
+      rule: span.rule,
+      score: span.score,
+      raw: span.raw,
+      start: span.start,
+      end: span.end,
+      replacement,
+    })
+  }
+  decisions.sort((a, b) => a.start - b.start)
+  return { text: output, decisions }
+}

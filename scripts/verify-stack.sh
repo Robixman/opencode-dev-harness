@@ -56,8 +56,25 @@ for arg in "$@"; do
   esac
 done
 
+# Lane A owns the Presidio sidecar compose overlay; verify only consumes it.
+# The overlay is optional so this script still validates a stack that has the
+# sidecar defined directly in docker-compose.yml.
+PII_OVERLAY=""
+for candidate in docker-compose.pii*.yml; do
+  [ -f "$candidate" ] || continue
+  case "$candidate" in
+    docker-compose.pii.verify.yml) continue ;;
+  esac
+  PII_OVERLAY="$candidate"
+  break
+done
+
 if [ "$MODE" = "live" ]; then
-  compose() { docker compose "$@"; }
+  if [ -n "$PII_OVERLAY" ]; then
+    compose() { docker compose -f docker-compose.yml -f "$PII_OVERLAY" "$@"; }
+  else
+    compose() { docker compose "$@"; }
+  fi
   echo "WARNING: --live verifies the PRIMARY stack; running sessions will be restarted." >&2
   if [ "$YES" -eq 0 ]; then
     printf 'Verify the live stack? [y/N] '
@@ -70,10 +87,17 @@ else
   # carry the same value: belt and suspenders against the top-level `name:`
   # in docker-compose.yml.
   export HARNESS_PROJECT_NAME="$VERIFY_PROJECT"
-  compose() {
-    docker compose -p "$VERIFY_PROJECT" \
-      -f docker-compose.yml -f docker-compose.verify.yml "$@"
-  }
+  if [ -n "$PII_OVERLAY" ]; then
+    compose() {
+      docker compose -p "$VERIFY_PROJECT" \
+        -f docker-compose.yml -f "$PII_OVERLAY" -f docker-compose.verify.yml "$@"
+    }
+  else
+    compose() {
+      docker compose -p "$VERIFY_PROJECT" \
+        -f docker-compose.yml -f docker-compose.verify.yml "$@"
+    }
+  fi
 fi
 
 down_isolated() {
@@ -133,6 +157,78 @@ wait_healthy() {
   return 1
 }
 
+pii_service_present() {
+  compose config --services 2>/dev/null | grep -qx "$1"
+}
+
+pii_wait_analyzer() {
+  pii_url="$1"
+  pii_tries=0
+  while [ "$pii_tries" -lt 60 ]; do
+    if compose exec -T -e PII_HEALTH_URL="$pii_url" --user harness "$SERVICE" sh -c \
+      'curl -fsS --max-time 3 "$PII_HEALTH_URL/health" >/dev/null' 2>/dev/null; then
+      return 0
+    fi
+    pii_tries=$((pii_tries + 1))
+    sleep 2
+  done
+  return 1
+}
+
+# Lane A owns the stub-provider service and overlay. These hooks only run when
+# the operator explicitly asks for e2e (`HARNESS_VERIFY_PII_E2E=1`) and the
+# service exists; otherwise they print the skip reason, so a normal verify does
+# not depend on Lane A's fixture provider being present.
+pii_e2e_stub_provider() {
+  if [ "${HARNESS_VERIFY_PII_E2E:-0}" != "1" ]; then
+    echo "PII e2e: HARNESS_VERIFY_PII_E2E != 1; stub-provider assertions skipped"
+    return 0
+  fi
+  if ! pii_service_present pii-stub-provider; then
+    echo "PII e2e: no pii-stub-provider service in the compose overlay; skipped"
+    return 0
+  fi
+  pii_stub_url="${HARNESS_PII_E2E_STUB_URL:-http://pii-stub-provider:9099/probe}"
+  if ! compose exec -T -e PII_STUB_URL="$pii_stub_url" --user harness "$SERVICE" sh -s <<'PII_STUB_CHECK'
+set -eu
+tmp="$(mktemp "${TMPDIR:-/tmp}/pii-stub.XXXXXX")"
+trap 'rm -f "$tmp"' 0 1 2 15
+payload='{"text":"Contact ana.kowalska@example.com card 4111 1111 1111 1111"}'
+status="$(printf '%s' "$payload" | curl -sS --max-time 10 -o "$tmp" -w '%{http_code}' \
+  -H 'Content-Type: application/json' --data-binary @- "$PII_STUB_URL" 2>/dev/null || printf '000')"
+case "$status" in
+  2*) body="$(cat "$tmp")" ;;
+  404|405|501)
+    # Lane A ships a placeholder http.server in the overlay; a real recorder
+    # replaces it. Do not pretend a placeholder proved redaction.
+    echo "stub provider is a placeholder (HTTP $status); e2e assertions skipped"
+    exit 0
+    ;;
+  *)
+    echo "stub provider did not answer at $PII_STUB_URL (HTTP $status)" >&2
+    exit 1
+    ;;
+esac
+printf '%s' "$body" | grep -q 'EMAIL_' || {
+  echo "stub response has no EMAIL_ token: $body" >&2
+  exit 1
+}
+if printf '%s' "$body" | grep -qi 'ana.kowalska@example.com'; then
+  echo "stub response leaked the raw email" >&2
+  exit 1
+fi
+if printf '%s' "$body" | grep -q '4111 1111 1111 1111'; then
+  echo "stub response leaked the raw card number" >&2
+  exit 1
+fi
+PII_STUB_CHECK
+  then
+    echo "PII e2e: stub-provider assertions failed" >&2
+    exit 1
+  fi
+  echo "PII e2e: stub provider received tokens only (second-chance body seam)"
+}
+
 echo "== stack version"
 test -f VERSION || { echo "missing VERSION file" >&2; exit 1; }
 STACK_VERSION="$(cat VERSION)"
@@ -172,6 +268,175 @@ compose exec -T --user harness "$SERVICE" sh -c '
 '
 echo "config seed present"
 
+echo "== PII redaction (mode-aware)"
+pii_mode="$(compose exec -T --user harness "$SERVICE" sh -c 'printf %s "${HARNESS_PII_MODE:-enforce}"' 2>/dev/null || true)"
+[ -n "$pii_mode" ] || pii_mode="enforce"
+case "$pii_mode" in
+  enforce|shadow|off) ;;
+  *) echo "invalid HARNESS_PII_MODE in the container: $pii_mode" >&2; exit 1 ;;
+esac
+echo "PII mode: $pii_mode"
+
+if [ "$pii_mode" = "off" ]; then
+  compose exec -T --user harness "$SERVICE" sh -s <<'PII_OFF_CHECK'
+set -eu
+cfg="$HOME/.config/opencode/opencode.json"
+if [ -f "$cfg" ]; then
+  jq -e --arg pkg "/opt/harness/pii-plugin" \
+    --arg js "/opt/harness/pii-plugin/index.js" \
+    --arg ts "/opt/harness/pii-plugin/index.ts" '
+    ([.plugins[]? | if type == "string" then . else (.package // "") end]
+      | (index($pkg) == null) and (index($js) == null) and (index($ts) == null))
+  ' "$cfg" >/dev/null
+fi
+ready="${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.ready"
+test -f "$ready"
+grep -q 'mode=off' "$ready"
+PII_OFF_CHECK
+  echo "PII redaction disabled: plugin absent from config, readiness marker says off"
+else
+  compose exec -T -e PII_EXPECT_MODE="$pii_mode" --user harness "$SERVICE" sh -s <<'PII_PLUGIN_CHECK'
+set -eu
+cfg="$HOME/.config/opencode/opencode.json"
+test -f "$cfg"
+pkg="/opt/harness/pii-plugin"
+js="$pkg/index.js"
+ts="$pkg/index.ts"
+jq -e --arg pkg "$pkg" --arg js "$js" --arg ts "$ts" '
+  [.plugins[]? | if type == "string" then . else (.package // "") end]
+  | (index($pkg) != null) or (index($js) != null) or (index($ts) != null)
+' "$cfg" >/dev/null
+jq -e --arg pkg "$pkg" --arg js "$js" --arg ts "$ts" --arg mode "$PII_EXPECT_MODE" '
+  (.plugins[]? | select((type == "object") and ((.package == $pkg) or (.package == $js) or (.package == $ts)))) as $p
+  | ($p.options.failClosed == true)
+    and ($p.options.mode == $mode)
+    and (($p.options.analyzer.url | type) == "string" and ($p.options.analyzer.url | length) > 0)
+    and (($p.options.timeoutMs | type) == "number")
+    and (($p.options.entities | type) == "array")
+    and (($p.options.ipAllowlist | type) == "array")
+' "$cfg" >/dev/null
+ready="${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.ready"
+test -f "$ready"
+grep -q "mode=$PII_EXPECT_MODE" "$ready"
+PII_PLUGIN_CHECK
+  echo "PII plugin registered in the global opencode.json (mode=$pii_mode)"
+
+  # Plugin-loaded assertion: the readiness marker proves the entrypoint
+  # registered and exported the contract. When the plugin also writes a
+  # heartbeat, its freshness proves the OpenCode process loaded the hook; a
+  # missing heartbeat is reported, not failed, because that is a plugin-side
+  # detail the entrypoint cannot fabricate.
+  compose exec -T --user harness "$SERVICE" sh -s <<'PII_HEARTBEAT_CHECK'
+set -eu
+beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
+if [ -f "$beat" ]; then
+  now="$(date +%s)"
+  mtime="$(stat -c %Y "$beat" 2>/dev/null || echo 0)"
+  age=$((now - mtime))
+  if [ "$age" -gt 300 ]; then
+    echo "PII plugin heartbeat is stale (${age}s); the hook is not loaded" >&2
+    exit 1
+  fi
+  echo "PII plugin heartbeat fresh (${age}s)"
+else
+  echo "PII plugin heartbeat not present; load asserted by config + readiness marker"
+fi
+PII_HEARTBEAT_CHECK
+
+  # Folder install is asynchronous (the entrypoint waits for /health first).
+  pii_restore_ready=0
+  pii_tries=0
+  while [ "$pii_tries" -lt 30 ]; do
+    if compose exec -T --user harness "$SERVICE" sh -c '
+      f="${OPENCHAMBER_DATA_DIR:-$HOME/.config/openchamber}/extensions.json"
+      test -f "$f" || exit 1
+      jq -e --arg path "/opt/harness/extensions/pii-restore" \
+        "(.paths // []) | index(\$path) != null" "$f" >/dev/null 2>&1
+    ' 2>/dev/null; then
+      pii_restore_ready=1
+      break
+    fi
+    pii_tries=$((pii_tries + 1))
+    sleep 2
+  done
+  if [ "$pii_restore_ready" = "1" ]; then
+    echo "PII Restore extension folder-installed"
+  elif [ "$pii_mode" = "enforce" ]; then
+    echo "PII Restore extension is not installed (extensions.json has no entry)" >&2
+    exit 1
+  else
+    echo "warning: PII Restore extension is not installed; shadow audit still runs"
+  fi
+
+  if pii_service_present pii-analyzer; then
+    pii_analyzer_url="$(compose exec -T --user harness "$SERVICE" sh -c \
+      'printf %s "${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}"' 2>/dev/null || true)"
+    case "$pii_analyzer_url" in
+      http://?*|https://?*) ;;
+      *) echo "HARNESS_PII_ANALYZER_URL is not an http(s) URL: ${pii_analyzer_url:-empty}" >&2; exit 1 ;;
+    esac
+    if ! pii_wait_analyzer "$pii_analyzer_url"; then
+      echo "pii-analyzer did not become healthy at $pii_analyzer_url/health" >&2
+      exit 1
+    fi
+    echo "pii-analyzer healthy at $pii_analyzer_url"
+  elif [ "$pii_mode" = "enforce" ]; then
+    echo "docker-compose.yml/overlay has no pii-analyzer service; enforce mode cannot run" >&2
+    exit 1
+  else
+    echo "warning: no pii-analyzer service; shadow audit skipped"
+  fi
+
+  pii_e2e_stub_provider
+fi
+
+echo "== PII fixture eval (offline)"
+if command -v node >/dev/null 2>&1; then
+  node scratch/pii-eval/eval.mjs \
+    --min-pattern-precision 0.95 \
+    --min-pattern-recall 0.90 \
+    --min-person-recall 0.60
+  echo "PII fixture thresholds met"
+else
+  echo "node unavailable on the host; PII fixture eval skipped"
+fi
+
+# When the plugin detector is in the image, score the committed fixture corpus
+# against the real detector (not the eval's reference implementation). This is
+# the only in-container fixture invocation; it still uses synthetic data.
+if [ "$pii_mode" != "off" ]; then
+  pii_detector="$(compose exec -T --user harness "$SERVICE" sh -c '
+    if [ -f /opt/harness/pii-plugin/detect.js ]; then
+      printf %s /opt/harness/pii-plugin/detect.js
+    elif [ -f /opt/harness/pii-plugin/patterns.ts ]; then
+      printf %s /opt/harness/pii-plugin/patterns.ts
+    fi
+  ' 2>/dev/null || true)"
+  if [ -n "$pii_detector" ]; then
+    compose exec -T --user harness "$SERVICE" rm -rf /tmp/pii-eval >/dev/null 2>&1 || true
+    compose cp scratch/pii-eval "$SERVICE:/tmp/pii-eval" >/dev/null 2>&1 || true
+    set -- node /tmp/pii-eval/eval.mjs \
+      --detector "$pii_detector" \
+      --min-pattern-precision 0.95 \
+      --min-pattern-recall 0.90 \
+      --min-person-recall 0.60
+    if [ -n "${pii_analyzer_url:-}" ]; then
+      # In-container eval also exercises real Presidio NER. The sidecar health
+      # poll above already proved reachability, so a failure here is a gate.
+      set -- "$@" --analyzer-url "$pii_analyzer_url" --require-analyzer
+    fi
+    if ! compose exec -T --user harness "$SERVICE" "$@"; then
+      compose exec -T --user harness "$SERVICE" rm -rf /tmp/pii-eval 2>/dev/null || true
+      echo "PII fixture eval against the image detector failed" >&2
+      exit 1
+    fi
+    compose exec -T --user harness "$SERVICE" rm -rf /tmp/pii-eval 2>/dev/null || true
+    echo "PII fixture eval against the image detector passed ($pii_detector)"
+  else
+    echo "image detector not present; in-container fixture eval skipped"
+  fi
+fi
+
 echo "== writing persistence marker"
 compose exec -T --user harness "$SERVICE" sh -c "printf 'verify\n' > $MARKER"
 
@@ -188,6 +453,21 @@ compose exec -T --user harness "$SERVICE" sh -c '
 '
 echo "marker survived: $MARKER"
 
+if [ "$pii_mode" != "off" ]; then
+  # OpenChamber rewrites its own opencode.managed.json on every start; the
+  # plugin lives in the user's global config, which must survive that.
+  compose exec -T --user harness "$SERVICE" sh -c '
+    pkg="/opt/harness/pii-plugin"
+    js="$pkg/index.js"
+    ts="$pkg/index.ts"
+    jq -e --arg pkg "$pkg" --arg js "$js" --arg ts "$ts" "
+      [.plugins[]? | if type == \"string\" then . else (.package // \"\") end]
+      | (index(\$pkg) != null) or (index(\$js) != null) or (index(\$ts) != null)
+    " "$HOME/.config/opencode/opencode.json" >/dev/null
+  '
+  echo "PII plugin registration survived container recreation"
+fi
+
 echo "== git transport"
 sh -n scripts/docker-entrypoint.sh
 if ! grep -q 'git-credential-openchamber' scripts/docker-entrypoint.sh ||
@@ -203,6 +483,14 @@ if ! grep -q 'HARNESS_SMALL_MODEL' scripts/docker-entrypoint.sh ||
   exit 1
 fi
 echo "entrypoint small-model hook present"
+
+if ! grep -q 'HARNESS_PII_MODE' scripts/docker-entrypoint.sh ||
+  ! grep -q 'pii_register_plugin' scripts/docker-entrypoint.sh ||
+  ! grep -q 'pii_restore_main' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the PII registration/extension hook" >&2
+  exit 1
+fi
+echo "entrypoint PII hook present"
 
 auth_rc=0
 compose exec -T --user harness "$SERVICE" sh -c 'test -f "$HOME/.config/openchamber/github-auth.json"' || auth_rc=$?

@@ -34,3 +34,42 @@ services:
       - ${HARNESS_VERIFY_WORKSPACE:-./data/verify/workspace}:/workspace
       # Same live extension sources as the primary stack.
       - ./extensions/preset-switcher:/opt/harness/extensions/preset-switcher:ro
+
+  # The analyzer sidecar is inherited from docker-compose.yml; the overlay only
+  # gives it a verify-scoped container name and keeps it fully internal so a
+  # verify run can never collide with (or expose) the primary sidecar.
+  pii-analyzer:
+    container_name: ai-harness-pii-analyzer-verify
+    ports: !override []
+    restart: "no"
+
+  # Stub OpenAI-compatible provider for the scratch stack. Placeholder only:
+  # the verify lane replaces the command with a recorder that writes request
+  # bodies for the raw-PII assertions and serves canned chat completions.
+  # verify-stack.sh targets pii-stub-provider:9099/probe when e2e is enabled.
+  # Internal-only; no host port is published.
+  pii-stub-provider:
+    image: ${HARNESS_VERIFY_STUB_PROVIDER_IMAGE:-python:3.12-slim}
+    container_name: ai-harness-pii-stub-provider-verify
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["python", "-m", "http.server", "9099"]
+    expose:
+      - "9099"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 9099), 2).close()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: "no"

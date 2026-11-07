@@ -1,0 +1,30 @@
+{
+  "name": "pii-restore",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "openchamber": ">=1.22.0"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "contributes": {
+      "panel": {
+        "id": "pii-restore",
+        "name": "PII Restore",
+        "icon": "eye",
+        "entry": "panel/index.html"
+      },
+      "page": true,
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "sessionEvents": {
+        "events": [
+          "turn-finished"
+        ],
+        "content": true
+      }
+    }
+  }
+}

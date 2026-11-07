@@ -134,6 +134,8 @@ RUN chmod 755 /usr/local/bin/harness-entrypoint \
 # seed layers above. The entrypoint folder-installs it from this exact path on
 # every start, so an image update refreshes the extension in place.
 COPY --chown=harness:harness extensions/preset-switcher /opt/harness/extensions/preset-switcher
+COPY --chown=harness:harness extensions/pii-restore /opt/harness/extensions/pii-restore
+COPY --chown=harness:harness seed/pii-plugin /opt/harness/pii-plugin
 
 # OPENCODE_CONFIG_DIR is intentionally not set: OpenCode would treat it as an
 # extra config directory on top of ~/.config/opencode. That path is the global
