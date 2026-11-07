@@ -607,7 +607,10 @@ export function adHocRecognizers(engine) {
   return [...groups.entries()].map(([entity, patterns]) => ({
     name: `harness_${entity.toLowerCase()}`,
     supported_entity: entity,
-    supported_languages: ["en"],
+    // Singular: Presidio's /analyze builds these with PatternRecognizer(**dict),
+    // which takes supported_language only. The plural key raises TypeError and
+    // the sidecar answers HTTP 400 for every call that carries ad-hoc entries.
+    supported_language: "en",
     patterns,
   }))
 }

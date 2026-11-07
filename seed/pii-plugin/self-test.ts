@@ -213,6 +213,25 @@ async function main() {
     const adHoc = adHocRecognizers(engine)
     assert.equal(adHoc.some((item) => item.supported_entity === "EMPLOYEE_ID"), true)
     assert.equal(adHoc.every((item) => Array.isArray(item.patterns) && item.patterns.length > 0), true)
+    // The sidecar builds these with PatternRecognizer(**dict) and answers HTTP
+    // 400 on any unexpected key (this once broke every real session while the
+    // eval probe, which sends no ad-hoc entries, stayed green).
+    const allowed = new Set([
+      "name", "supported_entity", "supported_language", "patterns", "deny_list",
+      "context", "deny_list_score", "global_regex_flags", "version", "country_code",
+    ])
+    for (const item of adHoc) {
+      for (const key of Object.keys(item)) {
+        assert.equal(allowed.has(key), true, `ad-hoc key rejected by from_dict: ${key}`)
+      }
+      for (const pattern of item.patterns) {
+        assert.deepEqual(Object.keys(pattern).sort(), ["name", "regex", "score"])
+        assert.ok(pattern.score >= 0 && pattern.score <= 1, "pattern score in [0,1]")
+        // The (?i) prefix is Python-re syntax for the sidecar (its flags field
+        // is folded in); strip it before asking Node to compile the rest.
+        new RegExp(String(pattern.regex).replace(/^\(\?i\)/, ""))
+      }
+    }
   })
 
   await check("vault appends encrypted records, skips torn tails, restores across rotation", () => {
