@@ -73,22 +73,13 @@ facts are recorded below; the original plan file is intentionally left unchanged
 | Oracle gate | PLAN MET WITH DOCUMENTED DEVIATIONS; no code defect |
 | Isolated `scripts/verify-stack.sh` (2026-11-07) | **ALL CHECKS PASSED**: plugin heartbeat, restore health/secret/extension, in-container fixture eval with the real analyzer (pattern tier + NER); stub e2e skipped by design |
 | Production `tmp2/VERIFY-restore-fixes.md` | D1–D7/P1/P2 PASS, but predates the `http.response` build and did not run `verify-stack.sh` |
+| Deployed Plan-B verification (2026-11-08, `ai-harness:test` `sha256:4b7be29…` / analyzer `sha256:02b425e…`) | **ALL GATES PASS**, incl. the `fcba5b4` SECRET-union/ID-precedence/span-tightening fix. Agent (in-container, bundle `evidence/20261108T084131Z/`): static 46/46 (plugin self-test 32, extension 5, `--require-analyzer` eval pattern 1.000/0.900 + PERSON recall 1.000); stub e2e enforce 13/13 (second-chance metadata + ECHO restore), shadow 6/6, off 5/5, fail-closed 3/3; A8 SKIP (no provider). Operator (host): O1–O6 PASS — real analyzer-outage fail-closed (UI `sidecar unavailable: ECONNREFUSED`, `primary seam failed; aborting provider call`, recovery OK), recreate + static 46 + restore 7/7, `.env` 0600 with secrets confined; O7 SKIP (same build). Sign-off in `test-plan/CHECKLIST.md`. Bundle and runnable assets (`run-all.sh`, `run-e2e.sh`, `stub-provider.mjs`, `assert-e2e.mjs`, `eval/`, `tools/`) live with the `pii-planb-test` deployment (`workspace/test-plan/`), outside this repo |
 
 ## Known issues (ranked)
 
-1. **S6 stub-provider e2e is a placeholder.** `docker-compose.verify.yml`
-   runs `python -m http.server`; `verify-stack.sh` curls it directly (not
-   through OpenCode/plugin) and skips on 404/405. The plan's (a) provider-body
-   assertions, (b) transcript-API-raw, (d) analyzer-stopped, (f) second-chance
-   leak assertions are therefore not genuinely exercised. Needs a real
-   OpenAI-compatible recorder stub + scripted session, run once with Docker.
-2. **Live evidence is one build stale.** Re-run `scripts/verify-stack.sh --live`
-   and `scripts/verify-restore-path.ts` after deploying the restore build; the
-   current `tmp2` report md5s predate it.
-3. **Real-NER fixture gate — closed in the isolated stack.** The offline eval
-   reports `SKIP` (no NER without the sidecar); the in-container
-   `--analyzer-url --require-analyzer` run passed in the 2026-11-07 isolated
-   verify, including the real analyzer's NER tier. Keep it in the live gate.
+1. **S6 stub-provider e2e — CLOSED 2026-11-08.** A5 runs the real recorder + real `opencode` session: enforce 13/13 covering provider-body, transcript-raw, second-chance and fail-closed assertions (`run-e2e.sh`, `stub-provider.mjs`, `assert-e2e.mjs` in the deployment's `workspace/test-plan/`).
+2. **Live evidence staleness — CLOSED 2026-11-08.** A4/A5 + O1–O4 ran against the current image IDs (`4b7be29…` / `02b425e…`), including the `fcba5b4` fix.
+3. **Real-NER fixture gate — closed in the isolated stack; re-confirmed 2026-11-08** in the deployed container (A3: PERSON recall 1.000 with `--require-analyzer`). Keep it in the live gate.
 4. **Plan text stale at L54 (8 hex) and L83 (http.response buffers).** This
    document is the addendum; update the plan if it is kept as a living doc.
 5. **Residuals:** reverse-index cap/raw-length limits; WS transport when
@@ -97,8 +88,11 @@ facts are recorded below; the original plan file is intentionally left unchanged
 
 ## Next pass
 
-1. Implement the real stub-provider recorder and wire the plan's (a)–(f)
-   assertions through an actual OpenCode session; run the scratch stack once.
-2. Run `verify-stack.sh --live` + `verify-restore-path.ts` on the deployed
-   restore build and record the build ids.
+1. ~~Implement the real stub-provider recorder and wire the plan's (a)–(f)
+   assertions through an actual OpenCode session; run the scratch stack once.~~
+   DONE 2026-11-08 (A5/A6: enforce 13/13, shadow 6/6, off 5/5, fail-closed 3/3).
+2. ~~Run `verify-stack.sh --live` + `verify-restore-path.ts` on the deployed
+   restore build and record the build ids.~~ DONE 2026-11-08 via the
+   deployment's test-plan gates (A0–A7 + O1–O6) on the current image IDs
+   (`4b7be29…` / `02b425e…`); `verify-stack.sh --live` as such was not run.
 3. Fold the plan addendum into the plan document if it stays authoritative.
