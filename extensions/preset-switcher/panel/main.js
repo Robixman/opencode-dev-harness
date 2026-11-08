@@ -19,7 +19,7 @@
   var LIST_FIELDS = ['skills', 'mcps'];
   var STATIC_MCP_DEFAULTS = ['*', 'context7', 'gh_grep', '!context7', '!gh_grep'];
   var OPENCODE_JSON = '~/.config/opencode/opencode.json';
-  var MODELS_SNAPSHOT_PATH = '~/.config/openchamber/preset-switcher-models.json';
+  var MODELS_SNAPSHOT = '~/.config/openchamber/preset-switcher-models.json';
   var SKILL_DIRS = ['.opencode/skills', '.agents/skills', '~/.config/opencode/skills', '~/.agents/skills', '~/.claude/skills'];
   var SKILLS_INSTALLED_SOURCES = '~/.config/openchamber/skills-installed-sources.json';
   var OPT_CAP = 300;
@@ -805,18 +805,19 @@
   // never re-renders (datalists are patched in place so edit focus is
   // preserved). Each source merges into the union on its own.
   // Model ids from the host-side catalog snapshot:
-  // { version: 1, updatedAt, models: ["provider/model", ...] }
-  // Also tolerates a raw api dump defensively:
-  // { data: [{ providerID, modelID }] } or { data: [{ providerID, id }] }.
+  // ["providerID/modelID", ...] and/or [{ providerID, model | modelID | id }].
+  // Also tolerates wrapped shapes defensively: { models: [...] } / { data: [...] }.
   // Strings only, trimmed, deduped, sorted, capped at OPT_CAP. Never throws.
   function modelsFromSnapshotContent(content) {
     var out = [];
     try {
       var obj = typeof content === 'string' ? JSON.parse(content) : content;
-      if (!obj || typeof obj !== 'object') return [];
       var list = null;
-      if (Array.isArray(obj.models)) list = obj.models;
-      else if (Array.isArray(obj.data)) list = obj.data;
+      if (Array.isArray(obj)) list = obj;
+      else if (obj && typeof obj === 'object') {
+        if (Array.isArray(obj.models)) list = obj.models;
+        else if (Array.isArray(obj.data)) list = obj.data;
+      }
       if (!list) return [];
       list.forEach(function (item) {
         if (typeof item === 'string') {
@@ -825,11 +826,15 @@
           return;
         }
         if (!isPlainObject(item)) return;
-        var provider = typeof item.providerID === 'string' ? item.providerID.trim() : '';
-        var modelId = typeof item.modelID === 'string' ? item.modelID.trim() : '';
-        if (!modelId && typeof item.id === 'string') modelId = item.id.trim();
+        var provider = typeof item.providerID === 'string' ? item.providerID.trim() :
+          (typeof item.provider === 'string' ? item.provider.trim() : '');
+        var modelId = '';
+        if (typeof item.model === 'string') modelId = item.model.trim();
+        else if (typeof item.modelID === 'string') modelId = item.modelID.trim();
+        else if (typeof item.id === 'string') modelId = item.id.trim();
         if (!modelId) return;
-        out.push(provider ? provider + '/' + modelId : modelId);
+        if (modelId.indexOf('/') !== -1) out.push(modelId);
+        else out.push(provider ? provider + '/' + modelId : modelId);
       });
     } catch (err) {}
     return uniqSorted(out);
@@ -838,13 +843,14 @@
   function enrichOptions() {
     if (!hostConnected || state.demo) return;
     // Host-side catalog snapshot (missing/stale is fine): always fail-open.
-    readFile(MODELS_SNAPSHOT_PATH)
+    readFile(MODELS_SNAPSHOT)
       .then(function (content) {
         if (!content || content.length > FILE_CHAR_LIMIT) return;
         var snapshotModels = modelsFromSnapshotContent(content);
         if (snapshotModels.length === 0) return;
         state.opts.models = uniqSorted(state.opts.models.concat(snapshotModels));
         updateDatalists();
+        refreshAllMultiPops();
       })
       .catch(function () {});
     readFile(OPENCODE_JSON)

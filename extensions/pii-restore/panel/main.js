@@ -23,14 +23,16 @@
   var CHANNEL = 'openchamber.sdk';
   var WIRE_VERSION = 1;
   var REQUEST_TIMEOUT_MS = 20000;
-  var BUILD = '0.1.0';
+  var BUILD = '0.1.1';
 
   // Minted tokens: uppercase TYPE (underscores allowed) + '_' + 12 uppercase
   // hex (e.g. EMAIL_9F2AC41BD07E, CREDIT_CARD_ABCDEF123456). The plugin never
   // mints lowercase hex, and legacy digits-only placeholders (EMP_00123) have
   // no vault entry, so they stay unscanned.
   var TOKEN_RE = /\b[A-Z][A-Z0-9_]{0,40}_[0-9A-F]{12}\b/g;
-  // Markers the redactor emits instead of a token: deliberately unrestorable.
+  // Legacy markers from older deployments: no vault entry exists behind them
+  // (the block policy was abolished 2026-11-08, nothing mints them anymore);
+  // they render as explicitly non-restorable chips.
   var BLOCKED_RE = /\[(IP_BLOCKED|SECRET_BLOCKED)\]/g;
   var MAX_TOKENS_PER_CALL = 200;
   var INPUT_LIMIT = 200000;
@@ -273,7 +275,7 @@
   }
 
   function serviceRestore(tokens) {
-    return hostRequest('serviceRequest', {
+    return hostRequest('service-request', {
       method: 'POST',
       path: '/restore',
       body: JSON.stringify({ tokens: tokens }),
@@ -319,7 +321,7 @@
   }
 
   function writeClipboard(text) {
-    return hostRequest('writeClipboard', { text: text }).catch(function () {
+    return hostRequest('clipboard-write', { text: text }).catch(function () {
       if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
         return navigator.clipboard.writeText(text);
       }
@@ -631,7 +633,8 @@
     var notes = el('div', 'card-sub');
     notes.textContent =
       'Lookup-only: tokens are sent, raw values come back — there is no token browser. ' +
-      '[IP_BLOCKED] and [SECRET_BLOCKED] markers have no stored value and cannot be restored. ' +
+      'Legacy [IP_BLOCKED]/[SECRET_BLOCKED] markers from older builds have no stored value and cannot be restored; ' +
+      'the current plugin never produces them (all detections tokenize). ' +
       'Resolved text lives in this view only; Clear drops it from memory.';
     noteCard.appendChild(notes);
     var buildLine = el('div', 'card-sub mono', 'pii-restore ' + BUILD);
