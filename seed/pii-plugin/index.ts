@@ -176,6 +176,7 @@ export default {
         retokenizeIndex,
         retokenize,
         degradedLogged: false,
+        fallbackLogged: false,
       }
       log(
         `mode=${config.mode} policy=${config.policyVersion} patterns=${engineResult.source}` +

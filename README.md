@@ -45,7 +45,9 @@ For a deployment that does not need this repository (production), see
 - Docker Engine with the Compose v2 plugin (`docker compose version`)
 - ~4 GB free disk for both images, network access for the first build and for
   the first start (npm packages are fetched then)
-- The analyzer sidecar runs spaCy `en_core_web_lg` and is limited to 2 GB RSS
+- The analyzer sidecar runs spaCy `en_core_web_lg` (parser/senter excluded at
+  load; "parser" and "senter" are never read by Presidio) plus
+  `xx_ent_wiki_sm` as the fallback language "xx"; ~2 GB RSS cap
 - Linux host recommended. macOS/Windows work through Docker Desktop, but file
   ownership options (`PUID`/`PGID`) matter less there.
 
@@ -335,7 +337,9 @@ raw and subagents/tools receive real values; `HARNESS_PII_RESTORE_OUTPUT=0`
 disables that, and `HARNESS_PII_HTTP_ONLY=1` keeps provider transport on HTTP so
 the streaming restore always applies. `HARNESS_PII_MODE=enforce` (default, primary
 fail-closed) / `shadow` (audit both seams, replace neither) / `off`.
-Public IPs are blocked (`[IP_BLOCKED]`), private ranges allowlisted, URLs kept.
+Public IPs and secrets are tokenized like every other detection (restorable
+`IP_…`/`SECRET_…`), private ranges stay raw, URLs are kept. There is no block
+decision anywhere in the stack.
 Synthetic fixtures only: `node scratch/pii-eval/eval.mjs` (offline fixture
 thresholds pass; the in-container run against the real sidecar is part of the
 live gate). `scripts/verify-stack.sh` is the stack gate; `scripts/verify-restore-path.ts`

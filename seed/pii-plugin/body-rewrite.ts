@@ -1,7 +1,7 @@
 /**
  * Second-chance body rewrite for the session.http.request hook.
  *
- * JSON bodies: parse, walk every string value, tokenize/block via the shared
+ * JSON bodies: parse, walk every string value, tokenize via the shared
  * in-plugin engine, re-serialize (object key insertion order is preserved).
  * Unparsable bodies: direct string-level replacement.
  *
@@ -128,7 +128,7 @@ export function rewriteBody(body, options = {}) {
         return result.text
       })
       const hasReplacement = decisions.some(
-        (decision) => decision.decision === "tokenize" || decision.decision === "block",
+        (decision) => decision.decision === "tokenize",
       )
       return {
         body: hasReplacement || retokenized ? JSON.stringify(walked) : body,

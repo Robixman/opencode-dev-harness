@@ -85,8 +85,9 @@ default OFF) is turned on for the visible page. On ON, the panel resolves
 only that page's non-block tokens in one batch (≤200) and fills in cells that
 returned a raw value; anything unmapped stays masked with its reason. The
 token→raw map is dropped — and the column re-renders masked — on switch OFF,
-Clear, page or filter changes, page hide, and unload. Block rows render a
-`— blocked` chip and are excluded from every restore batch.
+Clear, page or filter changes, page hide, and unload. Legacy block rows (the
+`block` policy was abolished 2026-11-08; only historical audit files carry
+them) render a `— blocked` chip and are excluded from every restore batch.
 
 ## Session names
 

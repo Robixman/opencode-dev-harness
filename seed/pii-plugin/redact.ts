@@ -4,7 +4,7 @@
  * what stops the two seams from drifting.
  */
 
-import { nerSpanPlausible, scan, tightenSidecarSpan } from "./patterns.ts"
+import { idSpanPlausible, nerSpanPlausible, scan, spanShapeValid, tightenSidecarSpan } from "./patterns.ts"
 import { applyRedactions } from "./tokenize.ts"
 
 function normaliseSidecarHits(hits, text = "") {
@@ -36,11 +36,21 @@ function normaliseSidecarHits(hits, text = "") {
       return { ...hit, start: tightened.start, end: tightened.end }
     })
     .filter((hit) => {
+      const value = text.slice(hit.start, hit.end)
       // NER sidecar hits are dropped here when they do not look like a name; a
       // code fragment would otherwise become a durable vault entry and a
       // retokenize seed. Only sidecar spans reach this function, so a
       // pattern-engine detection is never dropped.
-      return nerSpanPlausible(hit.type, text.slice(hit.start, hit.end))
+      if (!nerSpanPlausible(hit.type, value)) return false
+      // Internal-ID family sidecar spans carry the sidecar's structural shape
+      // requirements (digit-anchored captures) independently of the registry
+      // YAML that produced them.
+      if (!idSpanPlausible(hit.type, value)) return false
+      // The pattern-engine's own shape validation (Luhn, IBAN mod-97, phone
+      // digit count, IP form) applies to sidecar hits of the same entities;
+      // without it a Presidio recognizer that loosened or fired on a fragment
+      // (phone "16865") would mint unvalidated.
+      return spanShapeValid(hit.type, value)
     })
 }
 

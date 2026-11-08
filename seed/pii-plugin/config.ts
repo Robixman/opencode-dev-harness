@@ -32,6 +32,11 @@ export const DEFAULT_SCOPE = "global"
 /**
  * Entity names sent to Presidio's /analyze. Secrets and internal ID patterns are
  * handled by the in-plugin engine instead of Presidio.
+ *
+ * ORGANIZATION is deliberately absent (operator decision, 2026-11-08): the
+ * analyzer's spaCy conf keeps ORGANIZATION in labels_to_ignore anyway ("has
+ * many false positives") and its mints were the single largest false-positive
+ * family. The tokenizer still handles the type if an operator re-adds it.
  */
 export const DEFAULT_ENTITIES = Object.freeze([
   "EMAIL_ADDRESS",
@@ -40,7 +45,6 @@ export const DEFAULT_ENTITIES = Object.freeze([
   "IBAN_CODE",
   "PERSON",
   "LOCATION",
-  "ORGANIZATION",
   "IP_ADDRESS",
 ])
 
@@ -97,6 +101,19 @@ export function loadConfig(env = process.env) {
     analyzerUrl,
     timeoutMs: positiveInt(envValue(env, "HARNESS_PII_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS),
     entities: parseEntities(envValue(env, "HARNESS_PII_ENTITIES")),
+    /**
+     * Complementary multilingual pass (operator decision, 2026-11-08): a
+     * second /analyze call with the sidecar's fallback language ("xx" →
+     * xx_ent_wiki_sm) runs ONLY when the primary pass found no NER-family hit
+     * (PERSON/LOCATION/ORG). A primary hit is final even when it is an
+     * over-wide span. Set HARNESS_PII_MULTILINGUAL=0 to disable the extra
+     * call.
+     */
+    multilangLanguage: !/^(0|false|no|off)$/i.test(
+      String(envValue(env, "HARNESS_PII_MULTILINGUAL") ?? "true").trim(),
+    )
+      ? "xx"
+      : undefined,
     ipAllowlist: String(envValue(env, "HARNESS_PII_IP_ALLOWLIST") ?? "")
       .split(/[,\s]+/)
       .map((item) => item.trim())

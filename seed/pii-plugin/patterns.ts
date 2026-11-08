@@ -485,6 +485,8 @@ const EMAIL_VALUE_SOURCE = String.raw`[A-Za-z0-9.!#$%&'*+/^_{|}~-]+@[A-Za-z0-9](
 const EMAIL_VALUE = new RegExp(EMAIL_VALUE_SOURCE)
 const EMAIL_LABEL_PREFIX = /^[A-Za-z][A-Za-z0-9_.-]{1,31}=$/
 const ID_LABEL = /^(?:SKU|EMP(?:LOYEE)?|OPERATOR|OP|ORDER|ORD|BIN|LOCKER|SHELF|SHLF)[ \t]+/i
+/** Leading label words a whole-match NER span may swallow ("Organization Acme Logistics Inc."). */
+const NER_LABEL_PREFIX = /^(?:organizations?|compan(?:y|ies)|entity|persons?|people|names?|locations?|cities?|addresses?)[: \t]+/i
 const ID_VALUE = new Map([
   ["SKU", /^[A-Z0-9][A-Z0-9-]{1,19}$/i],
   ["ORDER", /^[A-Z0-9][A-Z0-9-]{2,23}$/i],
@@ -513,27 +515,65 @@ export function tightenSidecarSpan(text, type, start, end) {
   if (from < 0 || to > input.length || to <= from) return { start, end }
   const canonical = canonicalEntityType(type)
   const slice = input.slice(from, to)
+  let emailStart = from
+  let emailEnd = to
   if (canonical === "EMAIL") {
     const match = EMAIL_VALUE.exec(slice)
-    if (!match || match.index === 0) return { start: from, end: to }
+    if (!match) return { start: from, end: to }
+    emailStart = from + match.index
+    emailEnd = emailStart + match[0].length
+    // A single label prefix ("ECHO_ME=jana@…") is not part of the address.
     const prefix = slice.slice(0, match.index)
-    if (!EMAIL_LABEL_PREFIX.test(prefix)) return { start: from, end: to }
-    const nextStart = from + match.index
-    const nextEnd = nextStart + match[0].length
-    if (nextStart < from || nextEnd > to || nextEnd <= nextStart) {
+    if (match.index !== 0 && EMAIL_LABEL_PREFIX.test(prefix)) {
+      emailStart = from + match.index
+    } else if (match.index !== 0) {
+      // Unknown richer prefix: leave the span alone (shrink-only contract).
       return { start: from, end: to }
     }
-    return { start: nextStart, end: nextEnd }
+    // Presidio's RFC-5322 atext class includes the quote and backtick, so a
+    // delimited address ("…', `jana@…`) mints a phantom vault entry distinct
+    // from the bare address. Strip surrounding quote runs from the value; the
+    // delimiters stay raw in the transcript like any other punctuation.
+    const value = slice.slice(emailStart - from, emailEnd - from)
+    const leading = /^(?:[`'"])+/.exec(value)
+    const trailing = /(?:[`'"])+$/.exec(value)
+    const trimmed = value
+      .slice(leading ? leading[0].length : 0, trailing ? -trailing[0].length : undefined)
+    if (trimmed.length >= 6 && EMAIL_VALUE.test(trimmed)) {
+      emailStart += leading ? leading[0].length : 0
+      emailEnd -= trailing ? trailing[0].length : 0
+    } else {
+      return { start: from, end: to }
+    }
+    if (emailStart < from || emailEnd > to || emailEnd <= emailStart) {
+      return { start: from, end: to }
+    }
+    return { start: emailStart, end: emailEnd }
   }
   const value = ID_VALUE.get(canonical)
-  if (!value) return { start: from, end: to }
-  const label = ID_LABEL.exec(slice)
-  if (!label) return { start: from, end: to }
-  const remainder = slice.slice(label[0].length)
-  if (remainder === "" || !value.test(remainder)) return { start: from, end: to }
-  const nextStart = from + label[0].length
-  if (nextStart <= from || nextStart >= to) return { start: from, end: to }
-  return { start: nextStart, end: to }
+  if (value) {
+    const label = ID_LABEL.exec(slice)
+    if (!label) return { start: from, end: to }
+    const remainder = slice.slice(label[0].length)
+    if (remainder === "" || !value.test(remainder)) return { start: from, end: to }
+    const nextStart = from + label[0].length
+    if (nextStart <= from || nextStart >= to) return { start: from, end: to }
+    return { start: nextStart, end: to }
+  }
+  if (canonical === "PERSON" || canonical === "LOCATION" || canonical === "ORG") {
+    // Whole-match NER spans can swallow a leading label word from the source
+    // text ("Organization Acme Logistics Inc."). Shrink to the remainder only
+    // when it still begins with a name-like letter; otherwise leave the span
+    // alone — shrink-only, and the plausibility gate still judges the value.
+    const label = NER_LABEL_PREFIX.exec(slice)
+    if (label && to - from > label[0].length) {
+      const remainder = slice.slice(label[0].length)
+      if (remainder.length >= 4 && /[A-Za-z\u00C0-\u024F]/.test(remainder)) {
+        return { start: from + label[0].length, end: to }
+      }
+    }
+  }
+  return { start: from, end: to }
 }
 
 /**
@@ -645,6 +685,30 @@ function validateSpan(entity, raw) {
 }
 
 /**
+ * Accept a code/asset file suffix: "Button.tsx", "audit.jsonl",
+ * "stub-provider.mjs", "PLAN-REVIEW-pii.md", "project-preset.json". A dot alone
+ * keeps real names such as St. Mary's, and no existing fixture name ends in
+ * these extensions.
+ */
+const FILE_SUFFIX = /\.(?:tsx?|jsx?|m?ts|cjs|mjs|json[c]?|jsonl|ya?ml|py|sh|lock|html?|css)$/i
+
+/**
+ * EVERY-CAPS acronym: "API", "SQL", "SDK", "PII", "MAC", "EADDRINUSE",
+ * "ISO8601". spaCy tags these as ORG/PERSON at 0.85 and in this workload they
+ * are always technology names, never organisations. "3M" survives (digit
+ * first), "P&G" survives (& is outside the class) — the accepted cost is a
+ * genuine ALL-CAPS org name (IBM, AWS) staying raw.
+ */
+const ALL_CAPS_ACRONYM = /^[A-Z][A-Z0-9]+$/
+
+/**
+ * Lowercase-only word: "max", "claude", "oracle", "vscode", "typeof". Treated
+ * as code/identifier vocabulary, not a name. The accepted cost is a name typed
+ * in lowercase staying raw.
+ */
+const LOWERCASE_WORD = /^[a-z][a-z0-9 .,+'/!:;$#%&*-]*$/
+
+/**
  * Plausibility gate for sidecar NER hits of PERSON, LOCATION and ORG.
  *
  * spaCy mislabels code fragments and model IDs as names ("hostRequest(",
@@ -654,29 +718,83 @@ function validateSpan(entity, raw) {
  * gate runs on sidecar NER spans only; pattern-engine spans are exact by
  * construction and are never subject to it.
  *
- * Rejects structural punctuation, SCREAMING_SNAKE fragments, camelCase and
- * values shorter than two characters, plus values whose letter ratio is below
- * 0.5 ("glm-5.3" is 0.43; "3M" is exactly 0.5 and survives).
+ * Rejects values shorter than four characters, values not starting with a
+ * letter, structural punctuation, SCREAMING_SNAKE fragments, camelCase, file
+ * suffixes, ALL-CAPS acronyms, lowercase-only words, and values whose letter
+ * ratio is below 0.5. The previous 2-character floor and the "3M survives"
+ * note are superseded by the 2026-11-08 operator decision that 1-3 character
+ * sidecar words are never minted.
  *
- * Deliberate false-passes: O'Brien, Jean-Pierre, St. Mary's and P&G keep their
- * apostrophe, hyphen, dot and ampersand, and "/" is not rejected. Deliberate
+ * Deliberate false-passes: O'Brien, Jean-Pierre and St. Mary's keep their
+ * apostrophe, hyphen and dot, and "/" is not rejected. Deliberate
  * false-negative cost: a parenthetical label such as "Muhammad Ali (boxer)" is
- * dropped along with the code fragments. That recall trade is accepted because
- * a dropped span only leaves text raw, while a false token persists a durable
- * vault entry and can corrupt a model ID or identifier downstream.
+ * dropped along with the code fragments, and the shape rules above leak rare
+ * genuine matches (ALL-CAPS org names, lowercase-typed names, digit-leading
+ * names, 1-3 character names and country codes). That recall trade is accepted
+ * because a dropped span only leaves text raw, while a false token persists a
+ * durable vault entry and can corrupt a model ID or identifier downstream.
  */
 export function nerSpanPlausible(type, value) {
   const canonical = canonicalEntityType(type)
   if (canonical !== "PERSON" && canonical !== "LOCATION" && canonical !== "ORG") return true
   const raw = String(value ?? "")
-  if (raw.length < 2) return false
+  // Length floor 4 (operator decision, 2026-11-08): spaCy's 1-3 character tags
+  // are technology vocabulary and unit suffixes ("UI", "IP", "MAC", "AI",
+  // "A5"/"A6" model fragments, "GB", "ps", "-s") — a true name, place or org is
+  // almost never such a short standalone token. The recall cost ("3M", "P&G",
+  // "IBM", "GB" as a country code) is a value that stays raw.
+  if (raw.length < 4) return false
+  // The span must start with a letter: Presidio boundaries leave command
+  // artifacts like ":** exit non-zero" or the paragraph fragment "≥1 token"
+  // inside the span.
+  if (!/[A-Za-z\u00C0-\u024F]/.test(raw[0] ?? "")) return false
   // Structural code punctuation; apostrophe is intentionally absent so names
-  // such as O'Brien and St. Mary's pass.
-  if (/[(){}\[\]"`=<>;\\|]/.test(raw)) return false
+  // such as O'Brien and St. Mary's pass. "/" stays out deliberately; "+" follows
+  // the same reasoning as the "/" case for real enum joins ("SITE/TENANT",
+  // "D1/D2/D3/D4/D5/D7 + P1/P2" fragments).
+  if (/[+(){}\[\]"`=<>;\\|]/.test(raw)) return false
   if (raw.includes("_")) return false
   if (/^[a-z][a-z0-9]*[A-Z]/.test(raw)) return false
+  if (FILE_SUFFIX.test(raw)) return false
+  if (ALL_CAPS_ACRONYM.test(raw)) return false
+  if (LOWERCASE_WORD.test(raw)) return false
   const letters = (raw.match(/[A-Za-z]/g) ?? []).length
   return letters / raw.length >= 0.5
+}
+
+/**
+ * Gate for sidecar hits of the internal-ID family (EMPLOYEE_ID, SKU, ORDER,
+ * BIN, SITE, TENANT, SHIFT), complementing nerSpanPlausible which only covers
+ * the NER family.
+ *
+ * The sidecar's ID recognizers run with Presidio's default global regex flags,
+ * which include case-insensitivity, and their captures are not digit-anchored.
+ * Without a digit, "BIN"/"BINary" shadows the English word "binary" and
+ * "ORDER"/"ordinary" matches "ordinary". The class invariant is that an
+ * internal ID contains at least one digit; enforce it here so a regulator-era
+ * sidecar image (or a relaxed registry YAML) cannot flood the vault with word
+ * mints. Apply this to span values only — pattern-engine spans are exact and
+ * never reach it.
+ */
+export function idSpanPlausible(type, raw) {
+  const canonical = canonicalEntityType(type)
+  switch (canonical) {
+    case "EMPLOYEE_ID":
+    case "SKU":
+    case "ORDER":
+    case "BIN":
+    case "SITE":
+    case "TENANT":
+    case "SHIFT":
+      return /[0-9]/.test(String(raw ?? ""))
+    default:
+      return true
+  }
+}
+
+/** Shape validation for individual detections (reused for sidecar hits). */
+export function spanShapeValid(entity, raw) {
+  return validateSpan(entity, raw)
 }
 
 export function scan(text, engine) {

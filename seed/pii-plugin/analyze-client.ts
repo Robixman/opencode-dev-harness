@@ -10,6 +10,9 @@
 
 import http from "node:http"
 import https from "node:https"
+import { canonicalEntityType } from "./tokenize.ts"
+
+const NER_FAMILY = new Set(["PERSON", "LOCATION", "ORG", "ORGANIZATION"])
 
 export const DEFAULT_TIMEOUT_MS = 8000
 export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -131,7 +134,48 @@ function normalizeHit(hit, text) {
 }
 
 /**
+ * True when the text contains scripts the primary "en" pipeline cannot reason
+ * about. Kept exported for diagnostics/operators; no longer the fallback
+ * trigger (the trigger is "primary pass had no NER hit", operator decision
+ * 2026-11-08).
+ */
+export function isNonLatinScript(text) {
+  return /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Thai}\p{Script=Devanagari}]/u.test(
+    String(text ?? ""),
+  )
+}
+
+function overlaps(a, b) {
+  return a.start < b.end && b.start < a.end
+}
+
+/**
+ * Merge the fallback-language hits into the primary analysis: the primary
+ * ("en") pass wins on every span it claims; secondary hits join only when they
+ * fill text the primary pass left untouched.
+ */
+export function mixAnalysis(primary, secondary) {
+  const base = Array.isArray(primary) ? primary.filter(Boolean) : []
+  const extra = Array.isArray(secondary) ? secondary.filter(Boolean) : []
+  const merged = [...base]
+  for (const hit of extra) {
+    // Overlap against primary and already-merged secondary hits identically.
+    if (merged.some((item) => overlaps(hit, item))) continue
+    merged.push(hit)
+  }
+  return merged
+}
+
+/**
  * POST /analyze and return normalised span hits.
+ *
+ * With `fallbackLanguage` set (the sidecar's "xx" model), a second pass runs
+ * only when the primary pass found no NER-family hit (PERSON/LOCATION/ORG) —
+ * operator decision 2026-11-08. A primary hit outranks the fallback even when
+ * it is an over-wide span; the fallback only fills texts the primary pipeline
+ * scored no name on. The fallback never carries ad-hoc recognizers (they are
+ * language-bound to the primary) and its hits only fill spans the primary left
+ * untouched.
  */
 export async function analyze(text, options = {}) {
   const input = String(text ?? "")
@@ -164,7 +208,51 @@ export async function analyze(text, options = {}) {
         : Array.isArray(payload?.analyze_results)
           ? payload.analyze_results
           : []
-  return results.map((hit) => normalizeHit(hit, input)).filter(Boolean)
+  const primary = results.map((hit) => normalizeHit(hit, input)).filter(Boolean)
+  const fallbackLanguage =
+    typeof options.fallbackLanguage === "string" && options.fallbackLanguage !== ""
+      ? options.fallbackLanguage
+      : undefined
+  if (!fallbackLanguage) return primary
+  // Trigger (operator decision): only texts the primary pass scored no
+  // name-shaped span on get the second call. A primary NER hit — even an
+  // over-wide one — is final.
+  if (
+    primary.some((hit) =>
+      NER_FAMILY.has(canonicalEntityType(hit.entity_type)),
+    )
+  ) {
+    return primary
+  }
+  const fallbackBody = { ...body, language: fallbackLanguage, ad_hoc_recognizers: undefined }
+  const fallbackPayload = await requestJson({
+    url: joinUrl(base, "analyze"),
+    method: "POST",
+    body: fallbackBody,
+    timeoutMs: options.timeoutMs,
+    maxBytes: options.maxBytes,
+  })
+  const fallbackResults = Array.isArray(fallbackPayload)
+    ? fallbackPayload
+    : Array.isArray(fallbackPayload?.results)
+      ? fallbackPayload.results
+      : Array.isArray(fallbackPayload?.data)
+        ? fallbackPayload.data
+        : Array.isArray(fallbackPayload?.analyze_results)
+          ? fallbackPayload.analyze_results
+          : []
+  const secondary = fallbackResults.map((hit) => normalizeHit(hit, input)).filter(Boolean)
+  const merged = mixAnalysis(primary, secondary)
+  if (typeof options.onFallback === "function") {
+    // Count-only telemetry (no values, no text) so the fallback can prove it
+    // engaged; receivers own silencing and log policy.
+    try {
+      options.onFallback(merged.length - primary.length)
+    } catch {
+      // Telemetry must never fail the analysis.
+    }
+  }
+  return merged
 }
 
 /**

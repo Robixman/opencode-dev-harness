@@ -36,7 +36,8 @@ services:
       HARNESS_PII_HTTP_ONLY: ${HARNESS_PII_HTTP_ONLY:-1}
       HARNESS_PII_EGRESS_TOOLS: ${HARNESS_PII_EGRESS_TOOLS:-webfetch,websearch}
       HARNESS_PII_ANALYZER_URL: ${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}
-      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,ORGANIZATION,EMP,OP,SKU,ORDER,BIN}
+      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,EMP,OP,SKU,ORDER,BIN}
+      HARNESS_PII_MULTILINGUAL: ${HARNESS_PII_MULTILINGUAL:-1}
       HARNESS_PII_TIMEOUT_MS: ${HARNESS_PII_TIMEOUT_MS:-8000}
       HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
       HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
@@ -73,7 +74,12 @@ services:
     init: true
     read_only: true
     tmpfs:
+      # gunicorn 25 writes control-server state under $HOME/.gunicorn; the
+      # container is read_only, so give just that subdirectory a tmpfs
+      # (uid 1001). Do NOT shadow all of /home/presidio: the baked spaCy
+      # models resolve through the interpreter path and must stay visible.
       - /tmp:size=64m,mode=1777
+      - /home/presidio/.gunicorn:size=16m,mode=0750,uid=1001,gid=1001
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -85,9 +91,6 @@ services:
       PORT: "3000"
       WORKERS: "1"
       LOG_LEVEL: ${PII_ANALYZER_LOG_LEVEL:-WARNING}
-      NLP_CONF_FILE: /app/presidio_analyzer/conf/harness_nlp.yaml
-      RECOGNIZER_REGISTRY_CONF_FILE: /app/presidio_analyzer/conf/harness_recognizers.yaml
-      ANALYZER_CONF_FILE: /app/presidio_analyzer/conf/default_analyzer.yaml
     healthcheck:
       test:
         - CMD

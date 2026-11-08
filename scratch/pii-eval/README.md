@@ -83,7 +83,7 @@ the reference recognizer must not double-report an IBAN group as a card.
 - **sidecar-names parity** — replays the exact names-only production sync (the
   11 recognizer names the deployed sidecar returns) through the plugin's own
   `definitionsFromNames` + `withEmbeddedCustomPatterns`, and requires: the
-  union engine keeps `SECRET` (`AKIAFAKE…` → `[SECRET_BLOCKED]`, no raw leak);
+  union engine keeps `SECRET` (`AKIAFAKE…` → `SECRET_<token>`, restorable);
   overlapping NER `ORG` + ID spans resolve to the ID token with zero `ORG`
   tokens; `tightenSidecarSpan("ECHO_ME=jana.kowalska@example.com",
   "EMAIL_ADDRESS",0,33)` returns `{start:8,end:33}`. This is the regression

@@ -73,12 +73,18 @@ services:
       HARNESS_PII_ANALYZER_URL: ${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}
       # Comma-separated analyzer entity list. Presidio names for the predefined
       # recognizers, plus the internal IDs from docker/pii-recognizers.yaml.
-      # URLs and private IPs are not in this list: URLs are kept, and the
-      # plugin replaces only public IPs with [IP_BLOCKED].
-      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,ORGANIZATION,EMP,OP,SKU,ORDER,BIN}
+      # ORGANIZATION is deliberately absent: the sidecar keeps it in
+      # labels_to_ignore ("has many false positives"). URLs are not in this
+      # list (kept); private IPs stay raw on the allowlist, public ones
+      # tokenize.
+      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,EMP,OP,SKU,ORDER,BIN}
+      # 1 adds a second /analyze pass ONLY for texts the primary pass scored no
+      # PERSON/LOCATION/ORG hit on (fallback language "xx" → xx_ent_wiki_sm in
+      # the sidecar); 0 keeps the single pass.
+      HARNESS_PII_MULTILINGUAL: ${HARNESS_PII_MULTILINGUAL:-1}
       # Per-request analyzer timeout (ms). lg NER needs a generous margin.
       HARNESS_PII_TIMEOUT_MS: ${HARNESS_PII_TIMEOUT_MS:-8000}
-      # IPs kept verbatim instead of [IP_BLOCKED] (loopback/private/local).
+      # IPs kept verbatim, not tokenized (loopback/private/local).
       HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
       # 0 keeps the second-chance layer strict; 1 lets a degraded pass through.
       HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
@@ -131,7 +137,12 @@ services:
     # Detection is stateless; the listener needs no writable filesystem.
     read_only: true
     tmpfs:
+      # gunicorn 25 writes control-server state under $HOME/.gunicorn; the
+      # container is read_only, so give just that subdirectory a tmpfs
+      # (uid 1001). Do NOT shadow all of /home/presidio: the baked spaCy
+      # models resolve through the interpreter path and must stay visible.
       - /tmp:size=64m,mode=1777
+      - /home/presidio/.gunicorn:size=16m,mode=0750,uid=1001,gid=1001
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -146,10 +157,11 @@ services:
       # WARNING keeps per-request metadata out of the logs. The service never
       # logs request or entity text at any level; never enable debug logging.
       LOG_LEVEL: ${PII_ANALYZER_LOG_LEVEL:-WARNING}
-      # Explicit config contract (also baked into the image):
-      NLP_CONF_FILE: /app/presidio_analyzer/conf/harness_nlp.yaml
-      RECOGNIZER_REGISTRY_CONF_FILE: /app/presidio_analyzer/conf/harness_recognizers.yaml
-      ANALYZER_CONF_FILE: /app/presidio_analyzer/conf/default_analyzer.yaml
+      # The conf contract (harness_nlp.yaml + harness_recognizers.yaml +
+      # harness_analyzer.yaml, supported_languages [en, xx]) is baked into the
+      # image ENV. Do not pin ANALYZER_CONF_FILE back to default_analyzer.yaml
+      # here: AnalyzerEngine fails its language-consistency check against the
+      # registry when the analyzer stays [en] while the registry is [en, xx].
     healthcheck:
       test:
         - CMD

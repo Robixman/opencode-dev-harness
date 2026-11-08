@@ -981,7 +981,11 @@ async function offlineContractChecks(meta, pluginDir) {
       'sidecar-names parity: union engine did not detect the AWS key'
     )
     const secretOut = pluginTokenize.applyRedactions(secretText, secretSpans, tokenService)
-    assert(secretOut.text.includes('[SECRET_BLOCKED]'), 'sidecar-names parity: SECRET was not blocked')
+    // Block policy abolished (2026-11-08): the SECRET mints a restorable token.
+    assert(
+      /SECRET_[0-9A-F]{12}/.test(secretOut.text),
+      'sidecar-names parity: SECRET did not tokenize'
+    )
     assert(
       !secretOut.text.includes('AKIAFAKE1234567890AB'),
       'sidecar-names parity: raw AWS key leaked'

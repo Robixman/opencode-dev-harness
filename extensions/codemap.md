@@ -99,7 +99,8 @@ This map covers packaging and wiring only.
 `pii-restore`:
 
 1. **Paste** — only pasted text is scanned (`TYPE_<12 uppercase hex>`, max
-   200/call); `[IP_BLOCKED]` / `[SECRET_BLOCKED]` markers are never sent.
+   200/call); legacy `[X_BLOCKED]` markers from older deployments are shown as
+   non-restorable, and no marker is ever produced by the current plugin.
 2. **Reveal** — `service-request POST /restore` → service → plugin loopback;
    restored values render as a view-only overlay, unknown/refused tokens stay
    visibly unrestored.

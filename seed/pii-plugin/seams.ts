@@ -125,11 +125,21 @@ export async function computePrimaryResult(text, unit, runtime) {
   if (useAnalyzer) {
     try {
       const analyzer = runtime.analyzeFn ?? analyze
+      // The fallback telemetry logs once per plugin instance, counts only.
+      const onFirstFallback =
+        config.multilangLanguage && !runtime.fallbackLogged
+          ? (extra) => {
+              runtime.fallbackLogged = true
+              log(`multilingual fallback pass ran sidecar language ${config.multilangLanguage}; merged ${extra} span(s)`)
+            }
+          : undefined
       sidecarHits = await analyzer(text, {
         url: config.analyzerUrl,
         timeoutMs: config.timeoutMs,
         entities: config.entities,
         adHocRecognizers: runtime.adHoc,
+        fallbackLanguage: config.multilangLanguage,
+        onFallback: onFirstFallback,
       })
     } catch (error) {
       if (config.mode === "enforce" && !config.degradeSecondChance) {
@@ -254,7 +264,7 @@ export async function runSecondChance(event, runtime) {
       retokenize: runtime.retokenize,
     })
     const hasReplacement = result.decisions.some(
-      (decision) => decision.decision === "tokenize" || decision.decision === "block",
+      (decision) => decision.decision === "tokenize",
     )
     // Do not replace a body for a JSON whitespace-only re-serialisation or an
     // allowlisted-IP "keep": provider prompt caches key on the exact bytes. A

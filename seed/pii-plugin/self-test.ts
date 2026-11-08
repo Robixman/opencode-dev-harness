@@ -13,21 +13,23 @@ import http from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { analyze, fetchRecognizers } from "./analyze-client.ts"
+import { analyze, fetchRecognizers, isNonLatinScript, mixAnalysis } from "./analyze-client.ts"
 import { AuditLog } from "./audit.ts"
 import { rewriteBody } from "./body-rewrite.ts"
 import { LruCache, SessionSkip, cacheKey, hashText } from "./cache.ts"
 import { deriveRestoreSecret, writeRestoreSecretFile } from "./config.ts"
 import { restoreHttpResponse } from "./http-restore.ts"
 import { log, logPath } from "./log.ts"
-import { adHocRecognizers, fallbackEngine, loadPatternEngine, nerSpanPlausible, scan } from "./patterns.ts"
+import { adHocRecognizers, fallbackEngine, idSpanPlausible, loadPatternEngine, nerSpanPlausible, scan } from "./patterns.ts"
 import { redactText } from "./redact.ts"
+import { tightenSidecarSpan } from "./patterns.ts"
 import { RetokenizeIndex, restoreToolInput, restoreTokens, seedRetokenizeIndex } from "./restore-text.ts"
 import { startRestoreServer, startRestoreServerWithRetry } from "./restore-server.ts"
 import { runPrimarySeam } from "./seams.ts"
 import {
   applyRedactions,
   createTokenService,
+  entityTypeForToken,
   extractTokens,
   isAllowlistedIp,
   isPlaceholder,
@@ -194,8 +196,10 @@ async function main() {
     assert.match(result.text, /PERSON_[0-9A-F]{12}/)
     assert.match(result.text, /EMAIL_[0-9A-F]{12}/)
     assert.match(result.text, /PHONE_[0-9A-F]{12}/)
-    assert.match(result.text, /\[IP_BLOCKED\]/)
-    assert.match(result.text, /\[SECRET_BLOCKED\]/)
+    // Default posture (HARNESS_PII_BLOCK unset): public IPs and secrets mint
+    // restorable tokens; the provider still only ever sees token bytes.
+    assert.match(result.text, /IP_[0-9A-F]{12}/)
+    assert.match(result.text, /SECRET_[0-9A-F]{12}/)
     for (const raw of [
       PERSON,
       "jana.kowalska@acme-logistics.example",
@@ -210,7 +214,49 @@ async function main() {
     assert.equal(result.text.includes("127.0.0.1"), true)
     assert.equal(result.text.includes("https://internal.example/docs?email=x@y.z"), true)
     assert.equal(result.decisions.some((decision) => decision.decision === "keep"), true)
-    assert.equal(result.decisions.filter((decision) => decision.decision === "block").length, 3)
+    assert.equal(result.decisions.filter((decision) => decision.decision === "block").length, 0)
+  })
+
+  await check("no block decision: secrets and public IPs are tokenized and vaulted", () => {
+    // Operator policy (2026-11-08): blocking is abolished stack-wide. Every
+    // detection mints a restorable token; the only non-token outcomes are
+    // deliberate "keep" passes (allowlisted/private IPs, URLs, placeholders).
+    const result = redactText(SYNTHETIC, {
+      engine,
+      tokenService,
+      sidecarHits: [
+        {
+          entity_type: "PERSON",
+          start: SYNTHETIC.indexOf(PERSON),
+          end: SYNTHETIC.indexOf(PERSON) + PERSON.length,
+          score: 0.92,
+          rule: "spacy",
+        },
+      ],
+    })
+    assert.doesNotMatch(result.text, /\[IP_BLOCKED\]/)
+    assert.doesNotMatch(result.text, /\[SECRET_BLOCKED\]/)
+    assert.match(result.text, /SECRET_[0-9A-F]{12}/)
+    assert.match(result.text, /IP_[0-9A-F]{12}/)
+    for (const d of result.decisions) {
+      if (d.decision === "tokenize") {
+        assert.ok(d.token, `a tokenize row must carry a token (${d.entity_type} ${d.raw})`)
+      }
+    }
+    assert.equal(
+      result.decisions.some((d) => d.decision === "block"),
+      false,
+      "no block decisions may exist",
+    )
+    // Secrets are restorable: the token type comes back through the prefix map.
+    const secretToken = result.text.match(/SECRET_[0-9A-F]{12}/)?.[0]
+    assert.equal(entityTypeForToken(secretToken), "SECRET")
+
+    // Legacy markers from older deployments stay placeholder-protected: the
+    // plugin must never mistake them for redactable content.
+    const legacy = "old transcript [IP_BLOCKED] and [SECRET_BLOCKED] markers"
+    const re = redactText(legacy, { engine, tokenService, sidecarHits: [] })
+    assert.equal(re.text, legacy)
   })
 
   await check("idempotent re-redaction is stable", () => {
@@ -233,7 +279,9 @@ async function main() {
     ]) {
       assert.equal(nerSpanPlausible("PERSON", junk), false, `NER gate should reject ${junk}`)
     }
-    for (const real of ["Jean-Pierre", "O'Brien", "St. Mary's", "Jana Nováková", "P&G", "3M"]) {
+    // "P&G"/"3M" were keepers until the 2026-11-08 length floor 4; now
+    // deliberate recall costs (asserted in the later FP check).
+    for (const real of ["Jean-Pierre", "O'Brien", "St. Mary's", "Jana Nováková"]) {
       assert.equal(nerSpanPlausible("PERSON", real), true, `NER gate should keep ${real}`)
       // ORGANIZATION normalises to ORG and must use the same gate.
       assert.equal(nerSpanPlausible("ORGANIZATION", real), true)
@@ -278,6 +326,121 @@ async function main() {
     assert.equal(result.text.includes("PERSON_"), false)
   })
 
+  await check("2026-11-08 audit FPs: acronym/file/lowercase NER spans, word-shaped ID spans, short phones", () => {
+    // Live vault rows the pii-audit panel exposed; each skipped a gate.
+    const nfp = [
+      ["ORG", "API"], ["ORG", "SQL"], ["ORG", "SDK"], ["ORG", "PII"],
+      ["ORG", "MCP"], ["ORG", "EADDRINUSE"], ["PERSON", "BIN"],
+      ["ORG", "Button.tsx"], ["ORG", "audit.jsonl"], ["ORG", "stub-provider.mjs"],
+      ["PERSON", "max"], ["PERSON", "claude"], ["ORG", "vscode"],
+      ["ORG", "worldwide"], ["LOCATION", "sector"],
+      // 2026-11-08 second pass: 1-3 character words and non-letter spans.
+      ["ORG", "UI"], ["ORG", "IP"], ["ORG", "MAC"], ["ORG", "AI"],
+      ["ORG", "A5"], ["ORG", "A6"], ["LOCATION", "GB"],
+      ["PERSON", "ps"], ["PERSON", "-s"], ["ORG", "D3"], ["PERSON", "Tab"],
+      ["ORG", ":** exit non-zero"], ["PERSON", "≥1 token"],
+    ]
+    for (const [type, value] of nfp) {
+      assert.equal(nerSpanPlausible(type, value), false, `NER gate should reject ${type} ${value}`)
+    }
+    for (const real of ["Jana Nováková", "O'Brien", "St. Mary's", "Jean-Pierre", "Dan Li"]) {
+      assert.equal(nerSpanPlausible("ORG", real), true, `NER gate must keep ORG ${real}`)
+      assert.equal(nerSpanPlausible("PERSON", real), true, `NER gate must keep PERSON ${real}`)
+    }
+    assert.equal(nerSpanPlausible("LOCATION", "Berlin"), true)
+    // Superseded keep cases (length floor 4 operator decision): recorded as
+    // deliberate recalls, not keepers.
+    assert.equal(nerSpanPlausible("ORG", "3M"), false)
+    assert.equal(nerSpanPlausible("ORG", "P&G"), false)
+
+    // Internal-ID family: a sidecar/registry span without a digit is a word.
+    for (const [type, value] of [
+      ["BIN", "binary"], ["BIN", "bind-mount"], ["BIN", "binding"],
+      ["ORDER", "ordering"], ["ORDER", "ordinary"], ["ORDER", "order will"],
+      ["SKU", "sku token"], ["SITE", "site staff"],
+    ]) {
+      assert.equal(idSpanPlausible(type, value), false, `ID gate should reject ${type} ${value}`)
+    }
+    // The gates apply inside the shared pipeline, not only as pure functions:
+    // a sidecar hit that passes no gate stays raw, and the pipeline's engine
+    // spans (pattern-backed, exact) are unaffected.
+    const carry = "ship binary and ordering past sku token"
+    const side = ["binary", "ordering", "sku token"].map((v) => ({
+      entity_type: v === "binary" ? "BIN" : v === "ordering" ? "ORDER" : "SKU",
+      start: carry.indexOf(v),
+      end: carry.indexOf(v) + v.length,
+      score: 0.9,
+      rule: "spacy",
+    }))
+    const result = redactText(carry, { engine, tokenService, sidecarHits: side })
+    assert.equal(result.text, carry, "word-shaped ID spans must not mint tokens")
+    assert.equal(result.decisions.some((d) => d.decision === "tokenize"), false)
+    // A digit-bearing counterpart mints normally (registry + plugin agree).
+    const realIds = "BIN-42 and ORDER-2026-0042 ship out"
+    const bin = realIds.indexOf("BIN-42")
+    const ord = realIds.indexOf("ORDER-2026-0042")
+    const realResult = redactText(realIds, {
+      engine,
+      tokenService,
+      sidecarHits: [
+        { entity_type: "BIN", start: bin, end: bin + "BIN-42".length, score: 0.9, rule: "bin" },
+        { entity_type: "ORDER", start: ord, end: ord + "ORDER-2026-0042".length, score: 0.9, rule: "order" },
+      ],
+    })
+    assert.match(realResult.text, /BIN_[0-9A-F]{12}/)
+    assert.match(realResult.text, /ORDER_[0-9A-F]{12}/)
+
+    // Short digit fragments must not become PHONE tokens via the sidecar.
+    const shortPhone = "desk 16865 extension"
+    const phoneHits = [{ entity_type: "PHONE", start: shortPhone.indexOf("16865"), end: shortPhone.indexOf("16865") + 5, score: 0.9 }]
+    const phoneResult = redactText(shortPhone, { engine, tokenService, sidecarHits: phoneHits })
+    assert.equal(phoneResult.text.includes("16865"), true, "a 5-digit fragment must stay raw")
+    assert.equal(phoneResult.decisions.some((d) => d.decision === "tokenize"), false)
+  })
+
+  await check("email sidecar span tightens to the address inside quotes", () => {
+    const quoted = `'jana.kowalska@example.com`
+    const result = tightenSidecarSpan(quoted, "EMAIL", 0, quoted.length)
+    assert.deepEqual(result, { start: 1, end: quoted.length })
+    const wrapped = `[jana.kowalska@example.com]`
+    const result2 = tightenSidecarSpan(wrapped, "EMAIL", 0, wrapped.length)
+    // Only quote runs are stripped; brackets are not part of the contract.
+    assert.deepEqual(result2, { start: 0, end: wrapped.length })
+    const plain = `jana.kowalska@example.com`
+    const result3 = tightenSidecarSpan(plain, "EMAIL", 0, plain.length)
+    assert.deepEqual(result3, { start: 0, end: plain.length })
+  })
+
+  await check("whole-match NER spans shrink off a swallowed leading label word", () => {
+    // Regression for the 2026-11-08 production Die(ReferenceError): this exact
+    // branch is on the redact path of any ORG-labelled span starting with a
+    // label word. raw/length mistakes here abort the provider call.
+    const text = "Organization Acme Logistics Inc. replied"
+    const start = text.indexOf("Organization Acme Logistics Inc.")
+    const result = redactText(text, {
+      engine,
+      tokenService,
+      sidecarHits: [
+        { entity_type: "ORG", start, end: start + "Organization Acme Logistics Inc.".length, score: 0.9, rule: "spacy" },
+      ],
+    })
+    assert.match(result.text, /ORG_[0-9A-F]{12} replied/)
+    assert.equal(result.text.includes("Organization "), true, "the label word stays outside the token span")
+    const mintedValue = result.text.match(/ORG_[0-9A-F]{12}/)
+    assert.ok(mintedValue)
+    // The value in the vault corresponds to the tightened remainder.
+    assert.equal(tokenService.tokenFor("ORG", "Acme Logistics Inc."), mintedValue[0])
+    // A non-label NER span stays whole.
+    const unchanged = "Node Foundation met"
+    const nStart = unchanged.indexOf("Node Foundation")
+    const result2 = redactText(unchanged, {
+      engine,
+      tokenService,
+      sidecarHits: [{ entity_type: "ORG", start: nStart, end: nStart + "Node Foundation".length, score: 0.9, rule: "spacy" }],
+    })
+    assert.equal(tokenService.tokenFor("ORG", "Node Foundation"), result2.text.match(/ORG_[0-9A-F]{12}/)[0])
+  })
+
   await check("body rewrite walks JSON values, preserves key order and flags second chance", () => {
     const body = JSON.stringify({
       model: "test-model",
@@ -314,8 +477,8 @@ async function main() {
     assert.equal(result.parsed, false)
     assert.match(result.body, /EMAIL_[0-9A-F]{12}/)
     assert.equal(result.body.includes("jana@acme.example"), false)
-    assert.equal(result.body.includes("[IP_BLOCKED]"), true)
-    assert.equal(result.body.includes("[SECRET_BLOCKED]"), true)
+    assert.match(result.body, /IP_[0-9A-F]{12}/)
+    assert.match(result.body, /SECRET_[0-9A-F]{12}/)
     const unchanged = rewriteBody("{ definitely not json", { engine, tokenService })
     assert.equal(typeof unchanged.body, "string")
   })
@@ -1456,7 +1619,7 @@ async function main() {
     )
   })
 
-  await check("applyRedactions blocks secrets and public IPs while keeping URLs", () => {
+  await check("applyRedactions tokenizes public IPs while keeping URLs and private ranges", () => {
     const text = "see https://x.example/a@b.c and 8.8.8.8 or 10.0.0.1"
     const result = applyRedactions(
       text,
@@ -1468,8 +1631,34 @@ async function main() {
       tokenService,
     )
     assert.equal(result.text.includes("https://x.example/a@b.c"), true)
-    assert.equal(result.text.includes("[IP_BLOCKED]"), true)
+    assert.match(result.text, /IP_[0-9A-F]{12}/)
     assert.equal(result.text.includes("10.0.0.1"), true)
+  })
+
+  await check("multilingual fallback pass fills non-Latin text the primary pass missed", () => {
+    assert.equal(isNonLatinScript("변경한 설정은 한국어"), true)
+    assert.equal(isNonLatinScript("встреча вWarsaw 2026"), true)
+    assert.equal(isNonLatinScript("П datum 11/8/2026"), true)
+    assert.equal(isNonLatinScript("reply from Safari via Django and Exit 0"), false)
+    assert.equal(isNonLatinScript(""), false)
+
+    const primary = [
+      { entity_type: "PERSON", start: 0, end: 10, score: 0.85, rule: "presidio" },
+      { entity_type: "EMAIL", start: 30, end: 52, score: 0.9, rule: "email_address" },
+    ]
+    const secondary = [
+      // Covered by the primary PERSON span: dropped.
+      { entity_type: "ORGANIZATION", start: 0, end: 6, score: 0.8, rule: "presidio" },
+      // New, non-overlapping: merged in.
+      { entity_type: "LOCATION", start: 60, end: 70, score: 0.8, rule: "presidio" },
+    ]
+    const merged = mixAnalysis(primary, secondary)
+    assert.equal(merged.length, 3)
+    assert.equal(merged.filter((h) => h.entity_type === "ORGANIZATION").length, 0)
+    assert.equal(merged.some((h) => h.entity_type === "LOCATION" && h.start === 60), true)
+    // Empty fallback changes nothing; empty primary keeps every fallback hit.
+    assert.deepEqual(mixAnalysis(primary, []), primary)
+    assert.deepEqual(mixAnalysis([], secondary), secondary)
   })
 
   await check("diagnostics log appends to HARNESS_PII_LOG", () => {

@@ -9,7 +9,7 @@ the user's original text.
 OpenCode transcript (raw, persisted)
         │
         ├─ session.context request copy ──► Presidio /analyze + in-plugin patterns
-        │        └─► deterministic tokens / [IP_BLOCKED] / [SECRET_BLOCKED]
+        │        └─► deterministic tokens (every detection, incl. secrets/public IPs)
         │              └─► encrypted vault append, then audit append
         │
         ├─ session.http.request final body ──► in-plugin patterns only
@@ -167,7 +167,8 @@ transport is OpenCode's **provider** WebSocket transport (model
 | `HARNESS_PII_MODE` | `enforce` | `enforce` / `shadow` / `off` |
 | `HARNESS_PII_ANALYZER_URL` | `http://pii-analyzer:3000` | analyzer base URL |
 | `HARNESS_PII_TIMEOUT_MS` | `8000` | primary seam timeout |
-| `HARNESS_PII_ENTITIES` | see `config.ts` | comma/space list of Presidio entities |
+| `HARNESS_PII_ENTITIES` | see `config.ts` | comma/space list of Presidio entities; ORGANIZATION is absent by default (the sidecar keeps it in `labels_to_ignore`) |
+| `HARNESS_PII_MULTILINGUAL` | on | second `/analyze` pass with the sidecar fallback language ("xx" → `xx_ent_wiki_sm`) **only for texts the primary pass scored no PERSON/LOCATION/ORG hit on**; merge adds only spans the primary pass left untouched. |
 | `HARNESS_PII_IP_ALLOWLIST` | built-in loopback/private set | extra IPs, CIDRs or hostnames kept as-is |
 | `HARNESS_PII_TOKEN_KEY` | per-install `<state>/token.key` | global harness token key material (recommended: 32+ random chars in `.env`) |
 | `HARNESS_PII_SCOPE` | `global` | scope mixed into every token HMAC |
@@ -267,18 +268,75 @@ whitespace-separated ID label is stripped when the remainder still matches the
 value pattern (`SKU SKU-7781` → `SKU-7781`). Tightening only ever shrinks; a
 no-match returns the span unchanged so a detection is never dropped.
 
-One deliberate exception: sidecar spans of the NER family (`PERSON`,
-`LOCATION`, `ORG`) that are implausible as NER values — code-shaped fragments
-with structural punctuation, `_`, camelCase shape, or a letter ratio below 0.5
-— are dropped before merging and minting. General-domain `en_core_web_lg`
-labels code and identifiers as entity spans (observed live: `"glm-5.3"` minted
-as `PERSON`, `"hostRequest('service"` as `ORG`), and such values poison the
-vault and the raw→token reverse index permanently. Pattern-engine spans are
-never dropped; names with apostrophes, hyphens or dots (`O'Brien`,
-`Jean-Pierre`, `St. Mary's`) survive the filter. The same plausibility
-predicate is applied when the restore reverse index is seeded from the vault
-at boot, so already-vaulted junk code fragments stop reaching the provider
-copy without rewriting the append-only vault.
+One deliberate exception: sidecar spans that are implausible as their entity
+values are dropped before merging and minting:
+
+- **NER family (`PERSON`, `LOCATION`, `ORG`)** — code-shaped fragments
+  (`nerSpanPlausible`): values shorter than 4 characters (operator decision,
+  2026-11-08: "UI", "IP", "MAC", "AI", "A5", "GB", "ps", "-s" are always
+  vocabulary), spans not starting with a letter (":** exit non-zero", "≥1
+  token"), structural punctuation, `_`, camelCase shape, `+`, letter ratio
+  below 0.5, file-suffix values (`Button.tsx`, `audit.jsonl`), ALL-CAPS
+  acronyms (`API`, `SQL`, `PII`, `EADDRINUSE`), and lowercase-only words
+  (`max`, `claude`, `vscode`). General-domain `en_core_web_lg` labels this
+  vocabulary as entity spans at 0.85, and every mint is durable (vault +
+  reverse index), so the shapes are dropped wholesale; the accepted cost is a
+  rare genuine match inside the dropped shapes (an ALL-CAPS org like `IBM`, a
+  name typed in lowercase, `3M`/`P&G`, a two-letter country code, a 1-3
+  character name). Capitalised tech words that are org-shaped (`Safari`,
+  `Django`, `Node`, `Panel`) and bare surnames emitted alone (`Kowalska`) are
+  **not** covered by a shape rule and still mint — see "Residual false
+  positives".
+- **Internal-ID family (`EMPLOYEE_ID`, `SKU`, `ORDER`, `BIN`, `SITE`,
+  `TENANT`, `SHIFT`)** — `idSpanPlausible` requires a digit in the value. With
+  Presidio's default `global_regex_flags` (which include case-insensitivity),
+  the registry patterns `BIN|...` and `ORDER|ORD` otherwise shadow the English
+  words "binary"/"bind" and "ordinary"/"ordering"; a digit requirement is the
+  class invariant (`bin_id`, `order_ref`).
+- **Pattern-backed families** — the pattern engine's own validators
+  (`spanShapeValid`: Luhn, IBAN mod-97, phone digit count, IP form) now apply to
+  sidecar hits of the same entities, so a fragment phone (`16865`, 5 digits)
+  minted by a Presidio recognizer is dropped.
+
+Sidecar spans are also tightened for two whole-match artifacts: a running
+email address delimited by quotes/backticks (`'jana@…`) shrinks to the bare
+address so the vault never holds a phantom duplicate, and a whole-match NER
+span that swallowed a leading label word (`Organization Acme Logistics Inc.`)
+shrinks to the value itself (`NER_LABEL_PREFIX`).
+
+Pattern-engine spans are never dropped by the NER/ID gates; names with
+apostrophes, hyphens or dots (`O'Brien`, `Jean-Pierre`, `St. Mary's`) survive
+the filter. The same plausibility predicates are applied when the restore
+reverse index is seeded from the vault at boot, so already-vaulted junk spans
+stop reaching the provider copy without rewriting the append-only vault.
+
+### Residual false positives (accepted recall trade, reviewed 2026-11-08)
+
+Shape rules cannot stop every mislabel without a lexicon, so these live
+observations still mint and are accepted: capitalised tech words as
+`ORG`/`PERSON` (`Safari`, `Django`, `Prisma`, `Express`, `Node`, `Panel`,
+`Markdown`, `Subagents`, `Gate`, `Next`), bare surnames alone as a span value
+(`Kowalska`), a slash-joined doc fragment (`SITE/TENANT` — "/" is deliberately
+never rejected, "St. Mary's" keeps it out of the structural set), prose
+fragments ending in digits (`Exit 0`), multi-word catalog phrases (`Muse Spark
+1.3 Contributor`), a 9-digit space-grouped number as `PHONE` (`0 3752 2072`),
+and Luhn-coinciding epoch timestamps as `CREDIT_CARD` (≈10% of random 13-digit
+numbers, both sides of the check digit already span the whole numeric token).
+Reducing the capitalised-word class would need whitelisting or a stricter NER
+model; it was left open because the affected tokens are short, stable and
+restorable.
+
+### Vault hygiene for operators upgrading across the gate
+
+Tokens minted before a gate tightening stay in the append-only vault and are
+restored when the model repeats the token ("restore of vaulted values is never
+gated"), so for one session after an upgrade old junk values can reappear in
+model output and in the audit panel's restore rows (the pii-audit panel also
+appends restore rows for every revealed lookup — direction `restore`, session
+`—`). New mints stop immediately; to purge the panel view rather than waiting,
+rotate the state directory (`HARNESS_DATA_DIR`) or archive + truncate
+`vault.jsonl`/`audit.jsonl` during a maintenance window — the plugin treats a
+missing or truncated vault as a fresh store.
 
 The ad-hoc set sent with every `/analyze` call is the synced engine **plus the
 embedded recognizers**: the sidecar registry cannot know entities the harness
@@ -302,19 +360,23 @@ e.g. EMAIL_9F3A21C4D5E6
 - Normalisation: emails lowercase; phones `+` plus digits (E.164 digits);
   names/locations/orgs casefolded; cards/IBAN spaces removed; IDs uppercase.
 - Already-tokenised values (`TYPE_<8-16 hex>`, `EMP_001`-style sequence tokens and
-  `[X_BLOCKED]` markers) pass through and are never re-minted. A hex-token shape
-  counts as already tokenised only when the vault knows it, so a real internal ID
-  such as `EMP_8FC6ED035FD3` is redacted instead of slipping through; sequence
-  tokens and markers are always protected. Re-redaction is idempotent.
+  legacy `[X_BLOCKED]` markers from older deployments) pass through and are never
+  re-minted. A hex-token shape counts as already tokenised only when the vault
+  knows it, so a real internal ID such as `EMP_8FC6ED035FD3` is redacted instead
+  of slipping through; sequence tokens, markers and vault-known tokens are always
+  protected. Re-redaction is idempotent.
 - URLs are protected: nothing inside an `http(s)://`, `ftp://`, `ws(s)://` or
   `mailto:` URL is tokenised. A secret embedded in a URL query is the exception:
-  it is blocked, never tokenised.
-- Public IPs → `[IP_BLOCKED]`. Loopback/private/link-local IPs are kept:
-  `127/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`,
-  `fe80::/10`, `localhost`, `host.docker.internal`.
-- Secrets → `[SECRET_BLOCKED]`, never vaulted, never logged. Recognised families:
-  PEM private keys, AWS access keys, OpenAI/Anthropic keys, GitHub tokens/PATs,
-  Slack tokens, Google API keys, Stripe keys, JWTs and bearer tokens.
+  it is tokenised and vaulted like any other secret.
+- Public IPs tokenize (restorable `IP_<token>`). Loopback/private/link-local IPs
+  are kept raw: `127/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
+  `fc00::/7`, `fe80::/10`, `localhost`, `host.docker.internal`.
+- Secrets tokenize (restorable `SECRET_<token>`), vaulted and audited but never
+  logged as raw. Recognised families: PEM private keys, AWS access keys,
+  OpenAI/Anthropic keys, GitHub tokens/PATs, Slack tokens, Google API keys,
+  Stripe keys, JWTs and bearer tokens. There is **no block decision**: the value
+  provider sees is always the token, and the token restores to the raw value at
+  every output seam.
 - Secrets and internal ID patterns are handled by the in-plugin engine; the
   sidecar is used for NER and its built-in pattern recognizers.
 

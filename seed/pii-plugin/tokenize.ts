@@ -241,7 +241,11 @@ export function createTokenService({ key, scope = "global", isKnownToken } = {})
     const trimmed = String(raw ?? "").trim()
     if (trimmed === "" || isProtectedPlaceholder(trimmed, knownToken)) return trimmed
     const canonical = canonicalEntityType(type)
-    if (canonical === "SECRET" || canonical === "URL") return trimmed
+    // URLs are never tokenised (span type guards skip them upstream), so a URL
+    // lookup returns the input unchanged. Secrets mint normally by default
+    // (restorable; the provider sees only the token) — the block posture is
+    // decided in applyRedactions, not here.
+    if (canonical === "URL") return trimmed
     const normalised = comparedNormalised(canonical, trimmed)
     const digest = createHmac("sha256", key)
       .update(`${scopeValue}\u0000${canonical}\u0000${normalised}`, "utf8")
@@ -557,16 +561,22 @@ export function applyRedactions(text, spans, tokenService, options = {}) {
     let replacement = null
     let token = null
     let decision = "keep"
-    if (span.type === "SECRET") {
-      replacement = "[SECRET_BLOCKED]"
-      decision = "block"
-    } else if (span.type === "IP_ADDRESS" || span.type === "IP") {
+    // No block decision exists: every detected value that reaches this point
+    // mints a token and a vault entry, so it is restorable at every output
+    // seam. Secrets and public IPs included — the provider only ever receives
+    // token bytes either way. The two "keep" cases below pass deliberately raw:
+    // allowlisted hosts/private IPs (operator-facing infrastructure, prompt
+    // cache stability) and protected placeholders. Legacy [*_BLOCKED] markers
+    // from older deployments are placeholder-protected, never re-minted, and
+    // never vaulted; nothing produces them anymore.
+    if (span.type === "IP_ADDRESS" || span.type === "IP") {
       if (isAllowlistedIp(span.raw, options.ipAllowlist)) {
         decision = "keep"
         replacement = null
       } else {
-        replacement = "[IP_BLOCKED]"
-        decision = "block"
+        token = tokenService.tokenFor(span.type, span.raw)
+        replacement = token !== span.raw ? token : null
+        decision = token !== span.raw ? "tokenize" : "keep"
       }
     } else {
       token = tokenService.tokenFor(span.type, span.raw)

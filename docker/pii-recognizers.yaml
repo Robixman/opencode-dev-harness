@@ -2,8 +2,12 @@
 #
 # Loaded at container start through RECOGNIZER_REGISTRY_CONF_FILE. Only the
 # recognizers listed here are active (plus spaCy NER, which Presidio adds
-# automatically for the NLP engine). Detection only: this file never decides
-# how a span is replaced; the harness plugin mints tokens locally.
+# automatically for the NLP engine per supported model language). Detection
+# only: this file never decides how a span is replaced; the harness plugin
+# mints tokens locally. supported_languages must match the analyzer's
+# (harness_analyzer.yaml derives [en, xx] in the image): "xx" carries the
+# multilingual xx_ent_wiki_sm NER pass; predefined recognizers are instantiated
+# per language with the same English patterns.
 #
 # Entity names match Presidio's canonical names so the plugin can map them
 # directly: EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, IP_ADDRESS,
@@ -15,10 +19,19 @@
 
 supported_languages:
   - en
+  - xx
 
 global_regex_flags: 26
 
 recognizers:
+  # --- NLP engine recognizer (explicit) -----------------------------------
+  # Presidio auto-adds the spaCy NER recognizer for every supported engine
+  # language and logs a WARNING when it is absent from this list ("NLP
+  # recognizer ... is not in the list"). Declaring it keeps worker boots clean.
+  - name: SpacyRecognizer
+    type: predefined
+    enabled: true
+
   # --- Predefined pattern recognizers -------------------------------------
   # Scores are Presidio defaults; the plugin's thresholds decide what to mint.
   # Context words let the analyzer's context enhancer raise borderline scores.
@@ -85,7 +98,10 @@ recognizers:
     supported_entity: SKU
     patterns:
       - name: "sku id"
-        regex: '\bSKU[- ]?([A-Z0-9][A-Z0-9-]{1,19})\b'
+        # The capture must contain a digit: global_regex_flags include
+        # IGNORECASE, so without the lookahead "SKU" also matches the lower-case
+        # English word "sku" (e.g. 'SKU' in prose) with a plain-word capture.
+        regex: '\bSKU[- ]?(?=[A-Z0-9-]{0,19}[0-9])([A-Z0-9][A-Z0-9-]{1,19})\b'
         score: 0.95
     context: [sku, product, item, article, stock, catalogue]
 
@@ -94,7 +110,10 @@ recognizers:
     supported_entity: ORDER
     patterns:
       - name: "order id"
-        regex: '\b(?:ORDER|ORD)[- ]?([A-Z0-9][A-Z0-9-]{2,23})\b'
+        # Require a digit in the capture (lookahead): with IGNORECASE,
+        # "ORDER"-"ordinary"/"ordering" otherwise shadow ordinary English
+        # words. ORDER-2026-0042, ORD-A23 both still match.
+        regex: '\b(?:ORDER|ORD)[- ]?(?=[A-Z0-9-]{0,23}[0-9])([A-Z0-9][A-Z0-9-]{1,22})\b'
         score: 0.95
     context: [order, ord, reference, ref, shipment, delivery]
 
@@ -103,7 +122,9 @@ recognizers:
     supported_entity: BIN
     patterns:
       - name: "labelled bin"
-        regex: '\b(?:BIN|LOCKER|SHELF|SHLF)[- ]?([A-Z0-9][A-Z0-9-]{0,11})\b'
+        # Require a digit in the capture: with IGNORECASE the binary word
+        # "binary"/"bind" starts with BIN and otherwise becomes a BIN token.
+        regex: '\b(?:BIN|LOCKER|SHELF|SHLF)[- ]?(?=[A-Z0-9-]{0,11}[0-9])([A-Z0-9][A-Z0-9-]{0,11})\b'
         score: 0.90
       - name: "locker code"
         regex: '\bL[- ]?\d{2,4}\b'

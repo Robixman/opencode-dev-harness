@@ -60,8 +60,9 @@ service. Follows the `preset-switcher` packaging pattern.
   `CREDIT_CARD_ABCDEF123456`), scanned from pasted text only. Lowercase hex and
   legacy digits-only placeholders such as `EMP_00123` are not scanned. Capped at
   200 tokens per call; overflow warns and resolves the first 200.
-- **Markers:** `[IP_BLOCKED]` / `[SECRET_BLOCKED]` are never sent upstream and
-  render as non-restorable chips — they have no stored value by design.
+- **Markers:** legacy `[IP_BLOCKED]` / `[SECRET_BLOCKED]` (older builds) are
+  never sent upstream and render as non-restorable chips — they have no stored
+  value. The current plugin no longer emits markers: every detection tokenizes.
 - **Copy affordance:** “Copy restored view” copies the plain-text restored
   rendering via the host clipboard (with an in-page fallback).
 - **No persistence:** resolved raw values live in memory only. Editing or
