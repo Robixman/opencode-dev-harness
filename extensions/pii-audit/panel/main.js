@@ -20,7 +20,7 @@
   var CHANNEL = 'openchamber.sdk';
   var WIRE_VERSION = 1;
   var REQUEST_TIMEOUT_MS = 20000;
-  var BUILD = '0.1.0';
+  var BUILD = '0.1.1';
   var SEARCH_DEBOUNCE_MS = 300;
   var MAX_RESTORE_BATCH = 200;
 
@@ -664,6 +664,7 @@
 
   function detailText(row) {
     var parts = [
+      'direction: ' + (row.direction === 'restore' ? 'restore' : 'mint'),
       'decision: ' + String(row.decision),
       'rule: ' + String(row.rule),
       'seam: ' + String(row.seam),
@@ -705,6 +706,14 @@
       var typeCell = el('td');
       typeCell.appendChild(el('span', 'chip', String(row.entity_type || '—')));
       typeCell.firstChild.setAttribute('data-tone', 'type');
+      // Restore rows keep the mint row's decision/token, so direction is the
+      // only visible difference: flag them with a chip (absent = mint).
+      if (row.direction === 'restore') {
+        var dirChip = el('span', 'chip', 'restore');
+        dirChip.setAttribute('data-tone', 'restore');
+        dirChip.title = 'A token turned back into its raw value at an output boundary.';
+        typeCell.appendChild(dirChip);
+      }
       tr.appendChild(typeCell);
       var valCell = el('td', 'value');
       valCell.appendChild(cellValue(row));
@@ -839,9 +848,12 @@
     filters.appendChild(grid);
 
     var decField = el('div', 'field');
-    decField.appendChild(el('span', 'field-name', 'Decision'));
+    decField.appendChild(el('span', 'field-name', 'Decision / direction'));
     var decisionSeg = el('div', 'row');
-    [['all', 'All'], ['tokenize', 'Tokenize'], ['block', 'Block']].forEach(function (pair) {
+    // All / Mint / Restore / Block. Server semantics: mint = mint-direction
+    // tokenize-family rows; restore = direction "restore"; block = block and
+    // shadow_block rows (always mint-direction).
+    [['all', 'All'], ['mint', 'Mint'], ['restore', 'Restore'], ['block', 'Block']].forEach(function (pair) {
       var b = el('button', 'btn btn-ghost btn-sm', pair[1]);
       b.type = 'button';
       b.setAttribute('data-decision', pair[0]);

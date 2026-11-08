@@ -899,6 +899,135 @@ async function main() {
     assert.equal(text.includes(raw), false, "audit output must never contain the raw value")
   })
 
+  await check("restore server batches N token audits into one append with per-token value_hmac", async () => {
+    const dir = join(tempRoot, "restore-audit-batch")
+    const vault = new VaultStore(dir)
+    const audit = new AuditLog(join(dir, "audit.jsonl"), {
+      mode: "enforce",
+      policyVersion: "pii-v1:enforce",
+      tokenService,
+    })
+    const items = [
+      { raw: "batch-restore@example.com", type: "EMAIL" },
+      { raw: "+48 601 111 222", type: "PHONE" },
+      { raw: "Batch Restore", type: "PERSON" },
+    ]
+    const tokens = []
+    const mintByToken = new Map()
+    for (const item of items) {
+      const token = tokenService.tokenFor(item.type, item.raw)
+      vault.append(token, item.raw)
+      mintByToken.set(
+        token,
+        audit.record(
+          {
+            entity_type: item.type,
+            token,
+            decision: "tokenize",
+            rule: "batch-test",
+            score: 0.9,
+            raw: item.raw,
+          },
+          { sessionId: "ses-batch-mint", seam: "context", rule: "primary", keyId: vault.keyId },
+        ),
+      )
+      tokens.push(token)
+    }
+
+    // Prove the handler takes the batched path: one recordBatch call, no
+    // per-token record calls. (Mint rows above were written before patching.)
+    let recordCalls = 0
+    let batchCalls = 0
+    const realRecord = audit.record.bind(audit)
+    const realRecordBatch = audit.recordBatch.bind(audit)
+    audit.record = (decision, context) => {
+      recordCalls += 1
+      return realRecord(decision, context)
+    }
+    audit.recordBatch = (decisions, context) => {
+      batchCalls += 1
+      return realRecordBatch(decisions, context)
+    }
+
+    const handle = await startRestoreServer({
+      vault,
+      secret: "restore-batch-secret",
+      host: "127.0.0.1",
+      port: 0,
+      mode: "enforce",
+      audit,
+      tokenService,
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/restore`, {
+        method: "POST",
+        headers: {
+          "x-harness-pii-secret": "restore-batch-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ tokens: [...tokens, "NOPE_000000000000"] }),
+      })
+      assert.equal(response.status, 200)
+      const payload = await response.json()
+      for (const item of items) {
+        const token = tokenService.tokenFor(item.type, item.raw)
+        assert.equal(payload.restored[token], item.raw)
+      }
+      assert.equal(Object.keys(payload.restored).length, items.length)
+    } finally {
+      await handle.close()
+    }
+
+    assert.equal(batchCalls, 1, "all restore rows must share one journal append")
+    assert.equal(recordCalls, 0, "handler must not fall back to per-token appends")
+
+    const text = readFileSync(join(dir, "audit.jsonl"), "utf8")
+    const rows = text
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line))
+    const restoreRows = rows.filter(
+      (row) => row.direction === "restore" && row.seam === "restore.server",
+    )
+    assert.equal(restoreRows.length, items.length, "one restore row per requested known token")
+    assert.equal(rows.length, items.length * 2, "mint rows + restore rows only")
+    const expectedKeys = [
+      "decision",
+      "direction",
+      "entity_type",
+      "key_id",
+      "mode",
+      "policy_version",
+      "recognizer",
+      "rule",
+      "score",
+      "seam",
+      "session_id",
+      "token",
+      "ts",
+      "v",
+      "value_hmac",
+    ]
+    for (const item of items) {
+      const token = tokenService.tokenFor(item.type, item.raw)
+      const row = restoreRows.find((entry) => entry.token === token)
+      assert.ok(row, `missing restore row for ${token}`)
+      const mint = mintByToken.get(token)
+      assert.equal(row.value_hmac, mint.value_hmac, `restore row ${token} must join its mint row`)
+      assert.equal(row.decision, "tokenize")
+      assert.equal(row.entity_type, item.type)
+      assert.equal(row.mode, "enforce")
+      assert.equal(row.policy_version, "pii-v1:enforce")
+      assert.equal(row.key_id, vault.keyId)
+      assert.equal(row.session_id, null)
+      // Fixed key set, and never a raw field or raw value.
+      assert.deepEqual(Object.keys(row).sort(), expectedKeys)
+      assert.equal("raw" in row, false)
+      assert.equal(text.includes(item.raw), false, `audit output leaked ${item.type}`)
+    }
+    assert.equal(statSync(join(dir, "audit.jsonl")).mode & 0o777, 0o600)
+  })
+
   await check("cache is LRU and skip set is per session", () => {
     const cache = new LruCache(2)
     cache.set("a", 1)

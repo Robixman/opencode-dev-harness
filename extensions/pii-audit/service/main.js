@@ -189,7 +189,13 @@ function readTail(file) {
   const fd = fs.openSync(file, 'r');
   try {
     const buf = Buffer.alloc(length);
-    fs.readSync(fd, buf, 0, length, start);
+    const bytesRead = fs.readSync(fd, buf, 0, length, start);
+    if (bytesRead !== length) {
+      // Short read: the file changed under us (truncated/rotated) between
+      // statSync and readSync. Buffer.alloc zero-fills the remainder, so
+      // serving it would fabricate bytes; answer "no rows" instead.
+      return { text: '', truncated: false, size: stat.size };
+    }
     return { text: buf.toString('utf8'), truncated: start > 0, size: stat.size };
   } finally {
     try {
@@ -203,15 +209,29 @@ function asStringArray(value) {
   return value.filter((item) => typeof item === 'string' && item.length > 0);
 }
 
-// Decision family: the panel filters on "all" | "tokenize" | "block", where
-// "tokenize" also matches shadow_tokenize and "block" also matches
-// shadow_block. Any other non-empty value matches exactly (e.g. a literal
-// "shadow_tokenize" filter from a future panel).
-function decisionMatches(entryDecision, filter) {
+// Decision/direction filter. The panel sends "all" | "mint" | "restore" |
+// "block":
+//   - restore = direction "restore" (a token turned back into its raw value at
+//     an output boundary; it keeps the mint row's tokenize decision).
+//   - block   = decision "block" or "shadow_block". Block rows mint no token, so
+//     they only ever appear as mint-direction events.
+//   - mint    = every other mint-direction event (direction absent or "mint")
+//     with a tokenize-family decision, i.e. tokenize or shadow_tokenize.
+//   - all     = no filter.
+// Legacy exact values still work: "tokenize" matches the tokenize family and
+// any other non-empty value matches the decision exactly.
+function decisionMatches(entry, filter) {
   if (!filter || filter === 'all') return true;
-  if (filter === 'tokenize') return entryDecision === 'tokenize' || entryDecision === 'shadow_tokenize';
-  if (filter === 'block') return entryDecision === 'block' || entryDecision === 'shadow_block';
-  return entryDecision === filter;
+  const isRestore = entry.direction === 'restore';
+  if (filter === 'restore') return isRestore;
+  if (filter === 'block') return entry.decision === 'block' || entry.decision === 'shadow_block';
+  if (filter === 'mint') {
+    return !isRestore && (entry.decision === 'tokenize' || entry.decision === 'shadow_tokenize');
+  }
+  if (filter === 'tokenize') {
+    return entry.decision === 'tokenize' || entry.decision === 'shadow_tokenize';
+  }
+  return entry.decision === filter;
 }
 
 function applyFilters(entries, filters) {
@@ -226,7 +246,7 @@ function applyFilters(entries, filters) {
   return entries.filter((entry) => {
     if (types.size > 0 && !types.has(entry.entity_type)) return false;
     if (sessions.size > 0 && !sessions.has(entry.session_id)) return false;
-    if (!decisionMatches(entry.decision, decision)) return false;
+    if (!decisionMatches(entry, decision)) return false;
     if (hasFrom && !(typeof entry.ts === 'number' && entry.ts >= dateFrom)) return false;
     if (hasTo && !(typeof entry.ts === 'number' && entry.ts <= dateTo)) return false;
     if (search) {
@@ -235,6 +255,7 @@ function applyFilters(entries, filters) {
         entry.entity_type,
         entry.session_id,
         entry.decision,
+        entry.direction,
         entry.rule,
         entry.seam,
         entry.recognizer,

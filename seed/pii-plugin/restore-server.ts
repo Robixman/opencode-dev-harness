@@ -11,7 +11,7 @@
 
 import http from "node:http"
 import { timingSafeEqual } from "node:crypto"
-import { recordRestore } from "./audit.ts"
+import { recordRestore, recordRestoreBatch } from "./audit.ts"
 import { extractTokens } from "./tokenize.ts"
 
 const MAX_BODY_BYTES = 256 * 1024
@@ -126,13 +126,24 @@ export function startRestoreServer(options = {}) {
 
   // A lookup is a restore event. Audit is best-effort: a broken journal must
   // not turn a successful restore into a 500.
+  const auditContext = {
+    seam: "restore.server",
+    rule: "restore",
+    keyId: vault.keyId,
+  }
   const auditRestore = (token, value) => {
     try {
-      recordRestore(options.audit, options.tokenService, { token, raw: value }, {
-        seam: "restore.server",
-        rule: "restore",
-        keyId: vault.keyId,
-      })
+      recordRestore(options.audit, options.tokenService, { token, raw: value }, auditContext)
+    } catch {
+      // Journal errors are diagnostics-only at this boundary.
+    }
+  }
+  // One request can request up to MAX_BODY_BYTES worth of tokens; journal them
+  // with a single append instead of one open/write/fsync per token.
+  const auditRestoreBatch = (items) => {
+    if (!items || items.length === 0) return
+    try {
+      recordRestoreBatch(options.audit, options.tokenService, items, auditContext)
     } catch {
       // Journal errors are diagnostics-only at this boundary.
     }
@@ -194,12 +205,14 @@ export function startRestoreServer(options = {}) {
         }
       }
       const restored = {}
+      const audited = []
       for (const token of requested) {
         const value = vault.lookup(token)
         if (value === undefined) continue
         restored[token] = value
-        auditRestore(token, value)
+        audited.push({ token, raw: value })
       }
+      auditRestoreBatch(audited)
       const result = { restored }
       if (typeof payload.text === "string") {
         let text = payload.text

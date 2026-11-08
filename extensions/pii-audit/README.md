@@ -26,18 +26,22 @@ service. Follows the `pii-restore` packaging pattern.
   (default `~/.local/share/pii-plugin/audit.jsonl`, mode 0600). One JSON
   object per line: `{ v, ts, mode, policy_version, key_id, session_id, seam,
   rule, decision, entity_type, token, value_hmac, recognizer, score }`; absent
-  `direction` means `mint` (old lines stay valid). The service has a
-  `filesystem` grant for exactly that path; the panel never reads files
-  directly and never writes.
+  `direction` means `mint` (old lines stay valid). Host-runtime services read
+  files directly as the same OS user, so no `filesystem` grant is involved —
+  the `pii-restore` service reads its secret file the same way; the panel never
+  reads files directly and never writes. The panel marks `direction: restore`
+  rows with a `restore` chip beside the type (no chip = mint), and the row
+  detail repeats the direction.
 - **Panel → service:** `serviceRequest { method: 'POST', path: '/audit',
   body: '{"filters": {"types": [...], "sessions": [...], "decision": "all",
   "dateFrom": 173…, "dateTo": 173…, "search": "…"}, "page": 1,
   "pageSize": 50}' }`. The service tails the file newest-first and answers
   `{ "total": N, "rows": […], "cursor": <next 1-based page | null>,
   "page": 1, "pageSize": 50, "pages": 4 }`. `cursor` is `null` on the last
-  page. Decision filter: `"all"` (no filter), `"tokenize"` (also matches
-  `shadow_tokenize`), `"block"` (also matches `shadow_block`); any other
-  non-empty value matches exactly.
+  page. Decision filter: `"all"` (no filter), `"mint"` (direction absent or
+  `mint` with decision `tokenize`/`shadow_tokenize`), `"restore"` (direction
+  `restore`), `"block"` (decision `block`/`shadow_block`; block rows are always
+  mint-direction). Legacy `"tokenize"` and exact decision values still match.
 - **Caps:** at most the newest ~1 MiB of `audit.jsonl` is scanned per request
   (older entries are out of window), at most 20,000 lines are parsed, and
   `pageSize` is clamped to 1–200. Unparsable lines are skipped, never fatal
@@ -47,7 +51,10 @@ service. Follows the `pii-restore` packaging pattern.
   body: '{"tokens": ["EMAIL_…", …]}' }`. At most 200 tokens per batch (400
   otherwise); the exact token list is forwarded to the plugin loopback (see
   below) and the `"restored"` map is passed straight back. Block rows mint no
-  token and the panel never sends them.
+  token and the panel never sends them. Reveal is scoped to the audit tail, not
+  the current session: any token present in the tail — including tokens minted
+  in other sessions — can be resolved. That is the single-operator,
+  password-gated trust model.
 - **Upstream:** the PII plugin loopback at `http://127.0.0.1:7331`,
   `POST /restore`. The host stays `127.0.0.1`; the port is a default that
   `HARNESS_PII_RESTORE_PORT` can override for tests.
@@ -65,8 +72,10 @@ service. Follows the `pii-restore` packaging pattern.
   logged, and never sent to the panel. When it is absent, `/restore` fails
   closed (HTTP 500) instead of calling upstream unauthenticated — while
   `/audit` keeps serving metadata.
-- **Grants:** `service` (audit tail + restore proxy) plus the `filesystem`
-  pattern for the audit file only. No transcript subscription, no vault, no
+- **Grants:** `service` (audit tail + restore proxy). The manifest also lists
+  the audit file under `filesystem`, but a host-runtime service reads it
+  directly as the same user; that entry is declarative, not the access path
+  (same precedent as `pii-restore`). No transcript subscription, no vault, no
   raw values anywhere outside the panel's in-memory revealed view.
 
 ## Masking guarantee
@@ -107,7 +116,9 @@ node service/self-test.js                          # from this directory
 node extensions/pii-audit/service/self-test.js     # from the repo root
 ```
 
-It prints `PASS` lines and a `15 checks passed` summary, and exits non-zero on
-failure. The panel itself is syntax-checked with `node --check`; its
+It prints `PASS` lines and a `18 checks passed` summary, and exits non-zero on
+failure. The batch covers the mint/restore/block filter split, an empty audit
+file and a partial trailing line as well as the restore-secret handoff. The
+panel itself is syntax-checked with `node --check`; its
 filter/pager/mask-clear paths are exercised against a live host (open the
 PII Audit Log page, filter, page, toggle reveal, hide the tab).

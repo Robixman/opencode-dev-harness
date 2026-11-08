@@ -146,9 +146,11 @@ function closeServer(server) {
   });
 }
 
-// Synthetic audit fixture: 8 entries, ascending ts, mixed types / sessions /
+// Synthetic audit fixture: 10 entries, ascending ts, mixed types / sessions /
 // decisions (including shadow_* and block rows with no token, which mint no
-// token by design). No raw values anywhere by construction.
+// token by design) plus two direction=restore rows (same decision/token as
+// their mint rows). The older rows omit direction, exercising the "absent =
+// mint" contract. No raw values anywhere by construction.
 function buildAuditFixture() {
   const base = 1700000000000;
   const rows = [
@@ -160,10 +162,12 @@ function buildAuditFixture() {
     { ts: base + 6000, entity_type: 'CREDIT_CARD', session_id: 'ses_ccc333', decision: 'tokenize', token: 'CARD_AAAAAAAA0006', recognizer: 'credit_card', score: 0.9, seam: 'context', rule: 'primary' },
     { ts: base + 7000, entity_type: 'PERSON', session_id: 'ses_aaa111', decision: 'shadow_block', token: null, recognizer: 'spacy', score: 0.4, seam: 'context', rule: 'primary' },
     { ts: base + 8000, entity_type: 'EMAIL_ADDRESS', session_id: 'ses_ccc333', decision: 'tokenize', token: 'EMAIL_F00DBABE1234', recognizer: 'email', score: 0.97, seam: 'context', rule: 'primary' },
+    { ts: base + 9000, entity_type: 'PHONE_NUMBER', session_id: 'ses_ddd444', decision: 'tokenize', token: 'PHONE_AAAAAAAA0002', recognizer: 'phone', score: 0.8, seam: 'restore.server', rule: 'primary', direction: 'restore' },
+    { ts: base + 10000, entity_type: 'CREDIT_CARD', session_id: 'ses_ddd444', decision: 'tokenize', token: 'CARD_AAAAAAAA0006', recognizer: 'credit_card', score: 0.9, seam: 'http.response', rule: 'primary', direction: 'restore' },
   ];
   return rows
-    .map((row) =>
-      JSON.stringify({
+    .map((row) => {
+      const entry = {
         v: 1,
         ts: row.ts,
         mode: 'enforce',
@@ -178,8 +182,11 @@ function buildAuditFixture() {
         value_hmac: 'ab'.repeat(32),
         recognizer: row.recognizer,
         score: row.score,
-      })
-    )
+      };
+      // Keep old lines direction-less: absent means mint.
+      if (row.direction) entry.direction = row.direction;
+      return JSON.stringify(entry);
+    })
     .join('\n') + '\n';
 }
 
@@ -255,16 +262,20 @@ async function main() {
   const pluginPort = await freePort();
   const servicePort = await freePort();
   const failPort = await freePort();
+  const emptyPort = await freePort();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pii-audit-self-test-'));
   const secretFile = path.join(tempDir, 'restore.secret');
   const auditFile = path.join(tempDir, 'audit.jsonl');
+  const emptyFile = path.join(tempDir, 'empty.jsonl');
   fs.writeFileSync(secretFile, SECRET + '\n', { mode: 0o600 });
   fs.chmodSync(secretFile, 0o600);
   fs.writeFileSync(auditFile, buildAuditFixture());
+  fs.writeFileSync(emptyFile, '');
 
   let fake = null;
   let first = null;
   let second = null;
+  let third = null;
 
   try {
     fake = await startFakePlugin(pluginPort);
@@ -286,18 +297,22 @@ async function main() {
 
     const all = await postAudit(base, { filters: {}, page: 1, pageSize: 50 });
     assert(all.status === 200, 'expected 200, got ' + all.status + ': ' + all.text);
-    assert(all.json && all.json.total === 8, 'expected total 8, got ' + all.text);
-    assert(Array.isArray(all.json.rows) && all.json.rows.length === 8, 'expected 8 rows, got ' + all.text);
+    assert(all.json && all.json.total === 10, 'expected total 10, got ' + all.text);
+    assert(Array.isArray(all.json.rows) && all.json.rows.length === 10, 'expected 10 rows, got ' + all.text);
     const newestFirst = all.json.rows.every(
       (row, i, list) => i === 0 || list[i - 1].ts >= row.ts
     );
     assert(newestFirst, 'rows are not newest-first: ' + all.text);
-    assert(all.json.rows[0].token === 'EMAIL_F00DBABE1234', 'newest row is not first: ' + all.text);
+    assert(all.json.rows[0].token === 'CARD_AAAAAAAA0006', 'newest row is not first: ' + all.text);
+    assert(
+      all.json.rows.filter((row) => row.direction === 'restore').length === 2,
+      'all should include both restore rows: ' + all.text
+    );
     assert(
       all.json.rows.every((row) => !Object.prototype.hasOwnProperty.call(row, 'raw')),
       'a row leaks a raw field: ' + all.text
     );
-    pass('service /audit tails newest-first with metadata only');
+    pass('service /audit tails newest-first with metadata only (mint + restore)');
 
     const byType = await postAudit(base, { filters: { types: ['EMAIL_ADDRESS'] }, pageSize: 50 });
     assert(byType.json && byType.json.total === 2, 'expected 2 EMAIL_ADDRESS rows, got ' + byType.text);
@@ -314,6 +329,28 @@ async function main() {
       'decision filter leaked: ' + byDecision.text
     );
     pass('service /audit decision=block matches block and shadow_block');
+
+    // Split filter: mint excludes restore rows (and block rows), restore picks
+    // only direction=restore, all includes both.
+    const byMint = await postAudit(base, { filters: { decision: 'mint' }, pageSize: 50 });
+    assert(byMint.json && byMint.json.total === 5, 'expected 5 mint rows, got ' + byMint.text);
+    assert(
+      byMint.json.rows.every(
+        (row) =>
+          row.direction !== 'restore' &&
+          (row.decision === 'tokenize' || row.decision === 'shadow_tokenize')
+      ),
+      'mint filter leaked a restore/block row: ' + byMint.text
+    );
+    pass('service /audit decision=mint excludes restore and block rows');
+
+    const byRestore = await postAudit(base, { filters: { decision: 'restore' }, pageSize: 50 });
+    assert(byRestore.json && byRestore.json.total === 2, 'expected 2 restore rows, got ' + byRestore.text);
+    assert(
+      byRestore.json.rows.every((row) => row.direction === 'restore'),
+      'restore filter leaked a mint row: ' + byRestore.text
+    );
+    pass('service /audit decision=restore returns only direction=restore rows');
 
     const bySession = await postAudit(base, { filters: { sessions: ['ses_bbb222'] }, pageSize: 50 });
     assert(bySession.json && bySession.json.total === 2, 'expected 2 ses_bbb222 rows, got ' + bySession.text);
@@ -352,7 +389,7 @@ async function main() {
     fs.appendFileSync(auditFile, '{"v":1,"ts":1799999999999,"mode":"eno');
     const partial = await postAudit(base, { filters: {}, pageSize: 50 });
     assert(partial.status === 200, 'expected 200 with a partial last line, got ' + partial.status);
-    assert(partial.json && partial.json.total === 8, 'partial line changed the total: ' + partial.text);
+    assert(partial.json && partial.json.total === 10, 'partial line changed the total: ' + partial.text);
     pass('service /audit tolerates a partial last line');
 
     const restore = await request(base + '/restore', {
@@ -393,6 +430,20 @@ async function main() {
     await stopService(first);
     first = null;
 
+    // Empty audit file: readTail must answer "no rows" without crashing (the
+    // short-read guard is exercised incidentally by the zero-size path).
+    third = spawnService(emptyPort, serviceEnv(emptyPort, pluginPort, emptyFile, secretFile));
+    await waitForService(emptyPort, 'service (empty audit file)');
+    const empty = await postAudit('http://127.0.0.1:' + emptyPort, { filters: {}, pageSize: 50 });
+    assert(empty.status === 200, 'expected 200 for an empty audit file, got ' + empty.status + ': ' + empty.text);
+    assert(
+      empty.json && empty.json.total === 0 && Array.isArray(empty.json.rows) && empty.json.rows.length === 0,
+      'empty audit file should yield no rows: ' + empty.text
+    );
+    pass('service /audit handles an empty audit file');
+    await stopService(third);
+    third = null;
+
     second = spawnService(failPort, serviceEnv(failPort, pluginPort, auditFile, path.join(tempDir, 'missing.secret')));
     await waitForService(failPort, 'service (secret file missing)');
     const failBase = 'http://127.0.0.1:' + failPort;
@@ -414,11 +465,12 @@ async function main() {
 
     const metaStill = await postAudit(failBase, { filters: {}, pageSize: 50 });
     assert(metaStill.status === 200, 'expected /audit to stay up, got ' + metaStill.status);
-    assert(metaStill.json && metaStill.json.total === 8, 'metadata changed while failing closed: ' + metaStill.text);
+    assert(metaStill.json && metaStill.json.total === 10, 'metadata changed while failing closed: ' + metaStill.text);
     pass('service /audit stays browsable while restore fails closed');
   } finally {
     await stopService(first);
     await stopService(second);
+    await stopService(third);
     if (fake) await closeServer(fake.server);
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

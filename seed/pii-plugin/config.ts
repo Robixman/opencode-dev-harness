@@ -254,14 +254,25 @@ function endsWithNewline(path) {
   }
 }
 
-export function appendLineSync(path, line) {
+/**
+ * Append several complete lines with one open/write/fsync/close.
+ *
+ * Semantics match appendLineSync per line: a torn tail is sealed with a leading
+ * newline instead of being concatenated with the first new record, every line
+ * ends with exactly one newline, and the file stays mode 0600. Callers pass
+ * already-serialised lines (JSON rows never contain a raw newline). Returns the
+ * number of lines written.
+ */
+export function appendLinesSync(path, lines) {
+  const rows = Array.isArray(lines) ? lines : []
+  if (rows.length === 0) return 0
   ensureDir(dirname(path))
   // If a previous append was torn without its newline, seal it into its own
   // (loader-skipped) line instead of concatenating the next record onto it.
   const prefix = existsSync(path) && !endsWithNewline(path) ? "\n" : ""
   const fd = openSync(path, "a", 0o600)
   try {
-    writeSync(fd, `${prefix}${line}\n`)
+    writeSync(fd, `${prefix}${rows.join("\n")}\n`)
     try {
       // fsync per append: a torn tail must be detectable, and a mapping must be
       // durable before the corresponding audit entry is written.
@@ -277,4 +288,9 @@ export function appendLineSync(path, line) {
   } catch {
     // Best effort.
   }
+  return rows.length
+}
+
+export function appendLineSync(path, line) {
+  appendLinesSync(path, [line])
 }

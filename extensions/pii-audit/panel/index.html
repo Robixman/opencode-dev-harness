@@ -137,6 +137,11 @@
         background: color-mix(in srgb, var(--oc-info, #2f81f7) 12%, transparent);
         border-color: color-mix(in srgb, var(--oc-info, #2f81f7) 34%, transparent);
       }
+      .chip[data-tone="restore"] {
+        background: color-mix(in srgb, var(--oc-success, #3fb950) 14%, transparent);
+        border-color: color-mix(in srgb, var(--oc-success, #3fb950) 38%, transparent);
+      }
+      .chip + .chip { margin-left: 4px; }
       .expander {
         background: transparent; border: 1px solid transparent; color: inherit;
         cursor: pointer; border-radius: 6px; padding: 2px 6px; font-size: 13px; line-height: 1;
