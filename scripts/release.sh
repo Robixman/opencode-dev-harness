@@ -80,6 +80,7 @@ printf '%s\n' "$NEW" > VERSION
 sed -i "s/^ARG HARNESS_VERSION=.*/ARG HARNESS_VERSION=${NEW}/" Dockerfile
 sed -i 's/\(\${HARNESS_VERSION:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
 sed -i 's/\(ai-harness:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
+sed -i 's/\(ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
 sed -i "s/^HARNESS_VERSION=.*/HARNESS_VERSION=${NEW}/" .env.example
 sed -i "s/^HARNESS_IMAGE_TAG=.*/HARNESS_IMAGE_TAG=${NEW}/" .env.example
 sed -i 's/^Stack version: `[^`]*`/Stack version: `'"$NEW"'`/' README.md
@@ -88,6 +89,7 @@ echo "== checking pins"
 grep -q "^ARG HARNESS_VERSION=${NEW}$" Dockerfile
 grep -q "HARNESS_VERSION:-\?${NEW}" docker-compose.yml
 grep -q "HARNESS_IMAGE_TAG:-${NEW}" docker-compose.yml
+grep -q "ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-${NEW}}" docker-compose.yml
 grep -q "^HARNESS_VERSION=${NEW}$" .env.example
 grep -q "^HARNESS_IMAGE_TAG=${NEW}$" .env.example
 grep -q "^Stack version: \`${NEW}\`" README.md

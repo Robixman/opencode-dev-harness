@@ -124,7 +124,7 @@ services:
         # Presidio analyzer release / source ref. Bump deliberately with the
         # plugin's policy version and re-run the fixture eval.
         PRESIDIO_REF: ${PRESIDIO_REF:-2.2.366}
-    image: ai-harness-pii-analyzer:${HARNESS_IMAGE_TAG:-0.0.1}
+    image: ai-harness-pii-analyzer:${HARNESS_IMAGE_TAG:-0.1.0}
     container_name: ${HARNESS_PII_CONTAINER_NAME:-ai-harness-pii-analyzer}
     init: true
     # Detection is stateless; the listener needs no writable filesystem.
