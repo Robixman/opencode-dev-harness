@@ -132,6 +132,10 @@ unset PRESET_SRC PRESET_TARGET
 #                                    1 lets a degraded second chance pass
 #   HARNESS_PII_TOKEN_KEY            HMAC key for TYPE_<12hex> tokens
 #   HARNESS_PII_RESTORE_SECRET       per-install loopback restore secret
+# When either secret is absent it is generated once (openssl, od fallback)
+# and persisted 0600 under the bind-mounted plugin state dir for reuse on
+# later boots; explicit env always wins. A fresh token key over a non-empty
+# vault still refuses to start (it would orphan existing tokens).
 #
 # Restore-secret handoff: the secret is exported to the OpenCode server env AND
 # materialised by the plugin at ~/.local/share/pii-plugin/restore.secret (0600)
@@ -170,6 +174,40 @@ pii_log() { printf '[harness][pii] %s\n' "$*"; }
 
 pii_nonempty() {
   [ -n "$(printf '%s' "${1:-}" | tr -d '[:space:]')" ]
+}
+
+# Generated key material lives here (bind-mounted home: survives recreates).
+PII_GENERATED_DIR="$APP_HOME/.local/share/pii-plugin"
+PII_GENERATED_TOKEN_KEY_FILE="$PII_GENERATED_DIR/generated-token.key"
+PII_GENERATED_RESTORE_SECRET_FILE="$PII_GENERATED_DIR/generated-restore.secret"
+
+# 32 random bytes as 64 hex chars. openssl first, od (coreutils) fallback.
+pii_mint_key() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32 2>/dev/null && return 0
+  fi
+  od -A n -t x1 -N 32 /dev/urandom 2>/dev/null | tr -d '[:space:]'
+}
+
+# Print the usable secret for $1=file: the explicit value ($2) wins, then the
+# persisted generated value, else mint + persist (0600). Logs to stderr so
+# callers can capture stdout cleanly. Returns non-zero when nothing usable.
+# (No `local`: POSIX sh only; names are function-prefixed and unset on exit.)
+pii_ensure_key() {
+  _pii_k=""
+  if pii_nonempty "$2"; then printf '%s' "$2"; return 0; fi
+  if [ -f "$1" ]; then
+    _pii_k="$(tr -d '[:space:]' <"$1" 2>/dev/null)"
+    if pii_nonempty "$_pii_k"; then printf '%s' "$_pii_k"; unset _pii_k; return 0; fi
+  fi
+  mkdir -p "$PII_GENERATED_DIR" 2>/dev/null || { unset _pii_k; return 1; }
+  chmod 700 "$PII_GENERATED_DIR" 2>/dev/null || true
+  _pii_k="$(pii_mint_key)"
+  pii_nonempty "$_pii_k" || { unset _pii_k; return 1; }
+  printf '%s' "$_pii_k" >"$1" 2>/dev/null || { unset _pii_k; return 1; }
+  chmod 600 "$1" 2>/dev/null || true
+  pii_log "$3 was not provided; generated and stored at $1 (0600, reused on next boot)" >&2
+  printf '%s' "$_pii_k"; unset _pii_k
 }
 
 pii_write_ready() {
@@ -398,6 +436,24 @@ if [ "$PII_MODE" = "off" ]; then
   pii_write_ready
   pii_log "PII redaction disabled (mode=off)"
 else
+  # Missing key material is minted once and persisted under the bind-mounted
+  # plugin state dir (explicit env always wins; shadow/off need no keys).
+  # A fresh token key over a non-empty vault would orphan existing tokens,
+  # so that combination still refuses to start. A missing restore secret is
+  # always safe to mint (it only gates panel access, not token resolution).
+  if ! pii_nonempty "$PII_TOKEN_KEY" \
+    && [ -s "$PII_GENERATED_DIR/vault.jsonl" ]; then
+    pii_log "HARNESS_PII_TOKEN_KEY is not set and the vault is non-empty; a fresh key would orphan existing tokens — refusing to start (restore the original key)"
+    exit 1
+  fi
+  PII_TOKEN_KEY="$(pii_ensure_key "$PII_GENERATED_TOKEN_KEY_FILE" "$PII_TOKEN_KEY" HARNESS_PII_TOKEN_KEY)" || {
+    pii_log "cannot establish a token key; refusing to start"
+    exit 1
+  }
+  PII_RESTORE_SECRET="$(pii_ensure_key "$PII_GENERATED_RESTORE_SECRET_FILE" "$PII_RESTORE_SECRET" HARNESS_PII_RESTORE_SECRET)" || {
+    pii_log "cannot establish a restore secret; refusing to start"
+    exit 1
+  }
   # Fail closed on missing key material in enforce mode: without a stable token
   # key the plugin cannot mint deterministic tokens, and without the restore
   # secret the panel cannot re-identify. Shadow still audits with absent keys.
