@@ -16,8 +16,9 @@ copies — without touching the terminal.
   skills, `skills_add` / `skills_remove` when present, MCPs (`*` and
   `!name` get their own chip tones), and the raw seat JSON.
 - **Edit mode** (View/Edit toggle) swaps cards for inputs: model and
-  effort dropdowns list every value used by any preset (never filtered
-  by the current value), with a `(custom…)` choice that reveals a
+  effort dropdowns list every known value — the live OpenCode catalog
+  (see below), plus every value used by any preset (never filtered
+  by the current value) — with a `(custom…)` choice that reveals a
   free-text field for fallback JSON arrays or hand-typed values; and
   comma-separated skills / skills-add / skills-remove / MCP fields
   (clear the field to see all suggestions).
@@ -39,6 +40,19 @@ Missing file, invalid JSON, empty presets, over-limit files, and host
 errors (`NOT_GRANTED`, `BAD_PATH`, `DENIED`, `HOST_TIMEOUT`, …) all
 surface as plain-language banners. Nothing is logged; no secrets are
 handled.
+
+## Model catalog snapshot
+
+The panel can only read files, so it cannot query the live OpenCode
+model catalog itself. The entrypoint publishes it: after the server is
+healthy, `preset_switcher_models_main` writes
+`$OPENCHAMBER_DATA_DIR/preset-switcher-models.json`
+(`{ "version": 1, "updatedAt": "<iso>", "models": ["provider/model", …] }`,
+atomic tmp+`mv`, mode `0600`, fail-open) from ``opencode api get
+/api/model`, refreshed once more after ~20 s for late-registering
+providers. The panel merges that list into the Model dropdown
+alongside preset-used models and `opencode.json` providers; a
+missing or stale snapshot simply falls back to the file-based values.
 
 ## Files
 

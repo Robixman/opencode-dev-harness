@@ -670,6 +670,14 @@ if ! grep -q 'HARNESS_PII_MODE' scripts/docker-entrypoint.sh ||
 fi
 echo "entrypoint PII hook present"
 
+if ! grep -q 'preset_switcher_models_main' scripts/*entrypoint.sh ||
+  ! grep -q 'model_snapshot_write' scripts/*entrypoint.sh ||
+  ! grep -q 'preset-switcher-models.json' scripts/*entrypoint.sh; then
+  echo "entrypoint is missing the preset-switcher model catalog snapshot hook" >&2
+  exit 1
+fi
+echo "entrypoint model catalog snapshot hook present"
+
 auth_rc=0
 compose exec -T --user harness "$SERVICE" sh -c 'test -f "$HOME/.config/openchamber/github-auth.json"' || auth_rc=$?
 if [ "$auth_rc" -gt 1 ]; then

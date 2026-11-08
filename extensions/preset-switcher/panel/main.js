@@ -19,10 +19,11 @@
   var LIST_FIELDS = ['skills', 'mcps'];
   var STATIC_MCP_DEFAULTS = ['*', 'context7', 'gh_grep', '!context7', '!gh_grep'];
   var OPENCODE_JSON = '~/.config/opencode/opencode.json';
+  var MODELS_SNAPSHOT_PATH = '~/.config/openchamber/preset-switcher-models.json';
   var SKILL_DIRS = ['.opencode/skills', '.agents/skills', '~/.config/opencode/skills', '~/.agents/skills', '~/.claude/skills'];
   var SKILLS_INSTALLED_SOURCES = '~/.config/openchamber/skills-installed-sources.json';
   var OPT_CAP = 300;
-  var BUILD = '1.6.1';
+  var BUILD = '1.6.3';
   var CUSTOM_VALUE = '__ps_custom__';
   var BUILTIN_PRESETS = ['openai', 'opencode-go', 'default-go'];
 
@@ -803,8 +804,49 @@
   // Best-effort enrichment from live files. Never rejects, never clears,
   // never re-renders (datalists are patched in place so edit focus is
   // preserved). Each source merges into the union on its own.
+  // Model ids from the host-side catalog snapshot:
+  // { version: 1, updatedAt, models: ["provider/model", ...] }
+  // Also tolerates a raw api dump defensively:
+  // { data: [{ providerID, modelID }] } or { data: [{ providerID, id }] }.
+  // Strings only, trimmed, deduped, sorted, capped at OPT_CAP. Never throws.
+  function modelsFromSnapshotContent(content) {
+    var out = [];
+    try {
+      var obj = typeof content === 'string' ? JSON.parse(content) : content;
+      if (!obj || typeof obj !== 'object') return [];
+      var list = null;
+      if (Array.isArray(obj.models)) list = obj.models;
+      else if (Array.isArray(obj.data)) list = obj.data;
+      if (!list) return [];
+      list.forEach(function (item) {
+        if (typeof item === 'string') {
+          var s = item.trim();
+          if (s) out.push(s);
+          return;
+        }
+        if (!isPlainObject(item)) return;
+        var provider = typeof item.providerID === 'string' ? item.providerID.trim() : '';
+        var modelId = typeof item.modelID === 'string' ? item.modelID.trim() : '';
+        if (!modelId && typeof item.id === 'string') modelId = item.id.trim();
+        if (!modelId) return;
+        out.push(provider ? provider + '/' + modelId : modelId);
+      });
+    } catch (err) {}
+    return uniqSorted(out);
+  }
+
   function enrichOptions() {
     if (!hostConnected || state.demo) return;
+    // Host-side catalog snapshot (missing/stale is fine): always fail-open.
+    readFile(MODELS_SNAPSHOT_PATH)
+      .then(function (content) {
+        if (!content || content.length > FILE_CHAR_LIMIT) return;
+        var snapshotModels = modelsFromSnapshotContent(content);
+        if (snapshotModels.length === 0) return;
+        state.opts.models = uniqSorted(state.opts.models.concat(snapshotModels));
+        updateDatalists();
+      })
+      .catch(function () {});
     readFile(OPENCODE_JSON)
       .then(function (content) {
         if (!content || content.length > FILE_CHAR_LIMIT) return;
@@ -1089,11 +1131,11 @@
 
   function closeAllMultis() {
     try {
-      var pops = document.querySelectorAll('[data-ps-multi-pop]');
+      var pops = document.querySelectorAll('[data-ps-multi-pop], [data-ps-single-pop]');
       for (var i = 0; i < pops.length; i += 1) {
         pops[i].hidden = true;
       }
-      var toggles = document.querySelectorAll('[data-ps-multi-toggle]');
+      var toggles = document.querySelectorAll('[data-ps-multi-toggle], [data-ps-single-toggle]');
       for (var j = 0; j < toggles.length; j += 1) {
         toggles[j].setAttribute('aria-expanded', 'false');
       }
@@ -1114,7 +1156,18 @@
       });
       document.addEventListener('keydown', function (e) {
         if (e && e.key === 'Escape' && openMulti) {
+          var prev = openMulti;
           closeAllMultis();
+          // Return focus to the toggle when Escape was pressed from inside
+          // the open popover, so keyboard users do not lose their place.
+          try {
+            if (
+              prev.toggle && prev.toggle.focus &&
+              document.activeElement && prev.wrap && prev.wrap.contains(document.activeElement)
+            ) {
+              prev.toggle.focus();
+            }
+          } catch (err) {}
         }
       });
     } catch (err) {}
@@ -1218,7 +1271,7 @@
 
   function refreshAllMultiPops() {
     try {
-      var pops = document.querySelectorAll('[data-ps-multi-pop]');
+      var pops = document.querySelectorAll('[data-ps-multi-pop], [data-ps-single-pop]');
       for (var i = 0; i < pops.length; i += 1) {
         rebuildMultiPop(pops[i]);
       }
@@ -1358,6 +1411,223 @@
     wrap.appendChild(toggle);
     wrap.appendChild(pop);
     return { wrap: wrap, toggle: toggle, pop: pop, rebuild: rebuild };
+  }
+
+  // Single-value dropdown (Model, Effort) as an in-panel scrollable popover.
+  // Native <select> popups open outside the narrow rail panel and get cut off
+  // by the sticky apply bar with no usable scroll, so these mirror the
+  // .ps-multi-pop pattern instead: an absolutely positioned list capped at
+  // ~190px with its own scroll, flipping upward when the seat sits near the
+  // bottom of the viewport. Option buttons truncate with ellipsis (full value
+  // in the title tooltip). Shares the multi-select outside-click / Escape
+  // handling via openMulti + closeAllMultis.
+  //
+  // opts: { label, placeholder, customText, unionFn, currentFn, isCustomFn,
+  //         onPick(value), onCustom() }
+  function createSingleSelect(seatName, fieldKey, opts) {
+    ensureMultiDocListeners();
+    var wrap = document.createElement('div');
+    wrap.className = 'ps-single-wrap';
+    var toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'btn btn-ghost ps-single-toggle';
+    toggle.setAttribute('data-ps-single-toggle', fieldKey);
+    toggle.setAttribute('data-ps-field', fieldKey + '-select');
+    toggle.setAttribute('data-seat', seatName);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-haspopup', 'listbox');
+    var labelSpan = document.createElement('span');
+    labelSpan.className = 'ps-single-label';
+    toggle.appendChild(labelSpan);
+    var caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.setAttribute('aria-hidden', 'true');
+    toggle.appendChild(caret);
+    var pop = document.createElement('div');
+    pop.className = 'ps-single-pop';
+    pop.hidden = true;
+    pop.setAttribute('data-ps-single-pop', fieldKey);
+    pop.setAttribute('data-seat', seatName);
+    pop.setAttribute('role', 'listbox');
+    pop.setAttribute('aria-label', opts.label + ' options for ' + seatName);
+
+    function paintToggle() {
+      var current = '';
+      var custom = false;
+      try {
+        current = opts.currentFn() || '';
+      } catch (err) {}
+      try {
+        custom = !!opts.isCustomFn();
+      } catch (err) {}
+      var shown = current || opts.placeholder;
+      labelSpan.textContent = shown;
+      toggle.title = current || shown;
+      toggle.setAttribute('data-placeholder', !current && !custom ? 'true' : 'false');
+      toggle.setAttribute('aria-label', opts.label + ' for ' + seatName + (current ? ': ' + current : ''));
+    }
+
+    function focusSibling(fromBtn, dir) {
+      try {
+        var items = [];
+        for (var i = 0; i < pop.children.length; i += 1) {
+          var child = pop.children[i];
+          if (child && child.tagName === 'BUTTON') items.push(child);
+        }
+        var at = items.indexOf(fromBtn);
+        var next = dir > 0 ? items[at + 1] : items[at - 1];
+        if (next && next.focus) next.focus();
+      } catch (err) {}
+    }
+
+    function bindPopKeys(btn) {
+      btn.addEventListener('keydown', function (e) {
+        if (!e) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          try {
+            if (e.preventDefault) e.preventDefault();
+          } catch (err) {}
+          focusSibling(btn, e.key === 'ArrowDown' ? 1 : -1);
+        } else if (e.key === 'Escape') {
+          try {
+            if (e.stopPropagation) e.stopPropagation();
+          } catch (err) {}
+          closeAllMultis();
+          try {
+            toggle.focus();
+          } catch (err2) {}
+        }
+      });
+    }
+
+    function rebuild() {
+      while (pop.firstChild) pop.removeChild(pop.firstChild);
+      var union = [];
+      try {
+        union = opts.unionFn() || [];
+      } catch (err) {
+        union = [];
+      }
+      var current = '';
+      var custom = false;
+      try {
+        current = opts.currentFn() || '';
+      } catch (err) {}
+      try {
+        custom = !!opts.isCustomFn();
+      } catch (err) {}
+      if (!union || union.length === 0) {
+        var empty = document.createElement('div');
+        empty.className = 'ps-single-empty';
+        empty.textContent = 'No options — choose (custom…) to type a value.';
+        pop.appendChild(empty);
+      } else {
+        union.forEach(function (v) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ps-single-opt';
+          btn.setAttribute('role', 'option');
+          btn.setAttribute('data-seat', seatName);
+          btn.setAttribute('aria-selected', !custom && v === current ? 'true' : 'false');
+          btn.title = v;
+          var txt = document.createElement('span');
+          txt.className = 'opt-text';
+          txt.textContent = v;
+          btn.appendChild(txt);
+          if (!custom && v === current) {
+            var tick = document.createElement('span');
+            tick.className = 'opt-tick';
+            tick.textContent = '✓';
+            tick.setAttribute('aria-hidden', 'true');
+            btn.appendChild(tick);
+          }
+          btn.addEventListener(
+            'click',
+            (function (val) {
+              return function () {
+                closeAllMultis();
+                try {
+                  opts.onPick(val);
+                } catch (err) {}
+                paintToggle();
+              };
+            })(v)
+          );
+          bindPopKeys(btn);
+          pop.appendChild(btn);
+        });
+      }
+      var customBtn = document.createElement('button');
+      customBtn.type = 'button';
+      customBtn.className = 'ps-single-opt';
+      customBtn.setAttribute('role', 'option');
+      customBtn.setAttribute('data-custom', 'true');
+      customBtn.setAttribute('data-seat', seatName);
+      customBtn.setAttribute('aria-selected', custom ? 'true' : 'false');
+      customBtn.title = opts.customText;
+      var customTxt = document.createElement('span');
+      customTxt.className = 'opt-text';
+      customTxt.textContent = opts.customText;
+      customBtn.appendChild(customTxt);
+      customBtn.addEventListener('click', function () {
+        closeAllMultis();
+        try {
+          opts.onCustom();
+        } catch (err) {}
+        paintToggle();
+      });
+      bindPopKeys(customBtn);
+      pop.appendChild(customBtn);
+      paintToggle();
+    }
+
+    pop._psRebuild = rebuild;
+    rebuild();
+
+    toggle.addEventListener('click', function (e) {
+      try {
+        if (e && e.stopPropagation) e.stopPropagation();
+      } catch (err) {}
+      var wasOpen = !pop.hidden;
+      closeAllMultis();
+      if (wasOpen) return;
+      rebuild();
+      pop.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      // Seats near the bottom have no room below (the sticky apply bar
+      // overlaps a downward list), so open upward instead.
+      try {
+        if (pop.classList && pop.classList.remove) pop.classList.remove('open-up');
+        var rect = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
+        var vh = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 600;
+        if (rect) {
+          var count = pop.children ? pop.children.length : 0;
+          var need = Math.min(190, 44 + count * 26);
+          var below = vh - rect.bottom;
+          if (below < need && rect.top > below) {
+            if (pop.classList && pop.classList.add) pop.classList.add('open-up');
+          }
+        }
+      } catch (err) {}
+      openMulti = { wrap: wrap, pop: pop, toggle: toggle };
+    });
+
+    toggle.addEventListener('keydown', function (e) {
+      if (e && e.key === 'ArrowDown' && pop.hidden) {
+        try {
+          if (e.preventDefault) e.preventDefault();
+        } catch (err) {}
+        toggle.click();
+        try {
+          var first = pop.children && pop.children.length > 0 ? pop.children[0] : null;
+          if (first && first.focus) first.focus();
+        } catch (err2) {}
+      }
+    });
+
+    wrap.appendChild(toggle);
+    wrap.appendChild(pop);
+    return { wrap: wrap, toggle: toggle, pop: pop, rebuild: rebuild, repaint: paintToggle };
   }
 
   function refreshSeatRemoveUI(seatName) {
@@ -2363,15 +2633,17 @@
       grid.appendChild(nameLabel);
     }
 
-    // Single-value fields (Model single-id case, Effort) use a native
-    // <select> pre-rendered from the union at edit start. Native selects
-    // never filter options by the current value the way Chromium filters
-    // <input list=datalist> suggestions, so every preset's values stay
-    // visible. A trailing "(custom…)" option reveals the free-text input
-    // for JSON fallback arrays, !negations, or any hand-typed value.
+    // Single-value fields (Model single-id case, Effort) use an in-panel
+    // scrollable popover (createSingleSelect) instead of a native <select>:
+    // native popups open outside the narrow rail and get clipped by the
+    // sticky apply bar with no usable scroll. The popover lists the union of
+    // every preset's values (never filtered by the current value the way
+    // Chromium filters <input list=datalist> suggestions), flips upward
+    // near the bottom of the viewport, and truncates long ids with ellipsis.
+    // A trailing "(custom…)" option reveals the free-text input for JSON
+    // fallback arrays or any hand-typed value.
     var modelLabel = el('label', 'field');
     modelLabel.appendChild(el('span', 'field-name', 'Model'));
-    var modelUnion = (state.opts.models && state.opts.models.length > 0) ? state.opts.models.slice() : [];
     var modelCurrent = seat._modelText || '';
     var modelSingle = false;
     try {
@@ -2380,32 +2652,6 @@
     } catch (err) { modelSingle = false; }
     if (!modelCurrent) modelSingle = true;
     if (!modelSingle) seat._modelCustom = true;
-    if (modelSingle && modelCurrent && modelUnion.indexOf(modelCurrent) === -1) {
-      modelUnion.push(modelCurrent);
-      modelUnion = uniqSorted(modelUnion);
-    }
-    var modelSelect = document.createElement('select');
-    modelSelect.setAttribute('data-ps-field', 'model-select');
-    modelSelect.setAttribute('data-seat', entry.name);
-    modelSelect.setAttribute('aria-label', 'Model for ' + entry.name);
-    if (!modelCurrent) {
-      var modelPh = document.createElement('option');
-      modelPh.value = '';
-      modelPh.textContent = 'Choose a model…';
-      modelSelect.appendChild(modelPh);
-    }
-    modelUnion.forEach(function (v) {
-      var opt = document.createElement('option');
-      opt.value = v;
-      opt.textContent = v;
-      modelSelect.appendChild(opt);
-    });
-    var modelCustomOpt = document.createElement('option');
-    modelCustomOpt.value = CUSTOM_VALUE;
-    modelCustomOpt.textContent = '(custom…) — type any id or JSON array';
-    modelSelect.appendChild(modelCustomOpt);
-    modelSelect.value = seat._modelCustom ? CUSTOM_VALUE : modelCurrent;
-    modelLabel.appendChild(modelSelect);
     var modelCustomWrap = document.createElement('div');
     modelCustomWrap.style.display = seat._modelCustom ? '' : 'none';
     modelCustomWrap.style.marginTop = '6px';
@@ -2423,55 +2669,55 @@
     bindDraftInput(modelCustomInput, entry.name, '_modelText');
     modelCustomInput.addEventListener('input', refreshHeader);
     modelCustomWrap.appendChild(modelCustomInput);
-    modelLabel.appendChild(modelCustomWrap);
-    modelSelect.addEventListener('change', function () {
-      if (!state.draft || !state.draft[entry.name]) return;
-      if (modelSelect.value === CUSTOM_VALUE) {
+    var modelSingleSel = createSingleSelect(entry.name, 'model', {
+      label: 'Model',
+      placeholder: 'Choose a model…',
+      customText: '(custom…) — type any id or JSON array',
+      unionFn: function () {
+        var u = (state.opts.models && state.opts.models.length > 0) ? state.opts.models.slice() : [];
+        var cur = state.draft && state.draft[entry.name] ? state.draft[entry.name]._modelText || '' : '';
+        var single = false;
+        try {
+          var probe = parseModelInput(cur);
+          single = probe.ok && typeof probe.value === 'string';
+        } catch (err) { single = false; }
+        if (!cur) single = true;
+        if (single && cur && u.indexOf(cur) === -1) {
+          u.push(cur);
+          u = uniqSorted(u);
+        }
+        return u;
+      },
+      currentFn: function () {
+        return state.draft && state.draft[entry.name] ? state.draft[entry.name]._modelText || '' : '';
+      },
+      isCustomFn: function () {
+        return !!(state.draft && state.draft[entry.name] && state.draft[entry.name]._modelCustom);
+      },
+      onPick: function (val) {
+        if (!state.draft || !state.draft[entry.name]) return;
+        state.draft[entry.name]._modelCustom = false;
+        state.draft[entry.name]._modelText = val;
+        modelCustomInput.value = val;
+        modelCustomWrap.style.display = 'none';
+        touchDraft();
+        refreshHeader();
+      },
+      onCustom: function () {
+        if (!state.draft || !state.draft[entry.name]) return;
         state.draft[entry.name]._modelCustom = true;
         modelCustomWrap.style.display = '';
         modelCustomInput.focus();
-        return;
-      }
-      state.draft[entry.name]._modelCustom = false;
-      state.draft[entry.name]._modelText = modelSelect.value;
-      modelCustomInput.value = modelSelect.value;
-      modelCustomWrap.style.display = 'none';
-      touchDraft();
-      refreshHeader();
+      },
     });
+    modelLabel.appendChild(modelSingleSel.wrap);
+    modelLabel.appendChild(modelCustomWrap);
+    modelCustomInput.addEventListener('input', function () { try { modelSingleSel.repaint(); } catch (err) {} });
     modelLabel.appendChild(el('span', 'field-hint', 'Choose from every preset — or (custom…) for a fallback array / any id.'));
     grid.appendChild(modelLabel);
 
     var variantLabel = el('label', 'field');
     variantLabel.appendChild(el('span', 'field-name', 'Effort level'));
-    var variantUnion = (state.opts.variants && state.opts.variants.length > 0) ? state.opts.variants.slice() : VARIANT_SUGGESTIONS.slice();
-    var variantCurrent = seat._variantText || '';
-    if (variantCurrent && variantUnion.indexOf(variantCurrent) === -1) {
-      variantUnion.push(variantCurrent);
-      variantUnion = uniqSorted(variantUnion);
-    }
-    var variantSelect = document.createElement('select');
-    variantSelect.setAttribute('data-ps-field', 'variant-select');
-    variantSelect.setAttribute('data-seat', entry.name);
-    variantSelect.setAttribute('aria-label', 'Effort level for ' + entry.name);
-    if (!variantCurrent) {
-      var variantPh = document.createElement('option');
-      variantPh.value = '';
-      variantPh.textContent = 'Choose effort…';
-      variantSelect.appendChild(variantPh);
-    }
-    variantUnion.forEach(function (v) {
-      var opt = document.createElement('option');
-      opt.value = v;
-      opt.textContent = v;
-      variantSelect.appendChild(opt);
-    });
-    var variantCustomOpt = document.createElement('option');
-    variantCustomOpt.value = CUSTOM_VALUE;
-    variantCustomOpt.textContent = '(custom…) — type your own';
-    variantSelect.appendChild(variantCustomOpt);
-    variantSelect.value = seat._variantCustom ? CUSTOM_VALUE : variantCurrent;
-    variantLabel.appendChild(variantSelect);
     var variantCustomWrap = document.createElement('div');
     variantCustomWrap.style.display = seat._variantCustom ? '' : 'none';
     variantCustomWrap.style.marginTop = '6px';
@@ -2486,22 +2732,44 @@
     bindDraftInput(variantCustomInput, entry.name, '_variantText');
     variantCustomInput.addEventListener('input', refreshHeader);
     variantCustomWrap.appendChild(variantCustomInput);
-    variantLabel.appendChild(variantCustomWrap);
-    variantSelect.addEventListener('change', function () {
-      if (!state.draft || !state.draft[entry.name]) return;
-      if (variantSelect.value === CUSTOM_VALUE) {
+    var variantSingleSel = createSingleSelect(entry.name, 'variant', {
+      label: 'Effort level',
+      placeholder: 'Choose effort…',
+      customText: '(custom…) — type your own',
+      unionFn: function () {
+        var u = (state.opts.variants && state.opts.variants.length > 0) ? state.opts.variants.slice() : VARIANT_SUGGESTIONS.slice();
+        var cur = state.draft && state.draft[entry.name] ? state.draft[entry.name]._variantText || '' : '';
+        if (cur && u.indexOf(cur) === -1) {
+          u.push(cur);
+          u = uniqSorted(u);
+        }
+        return u;
+      },
+      currentFn: function () {
+        return state.draft && state.draft[entry.name] ? state.draft[entry.name]._variantText || '' : '';
+      },
+      isCustomFn: function () {
+        return !!(state.draft && state.draft[entry.name] && state.draft[entry.name]._variantCustom);
+      },
+      onPick: function (val) {
+        if (!state.draft || !state.draft[entry.name]) return;
+        state.draft[entry.name]._variantCustom = false;
+        state.draft[entry.name]._variantText = val;
+        variantCustomInput.value = val;
+        variantCustomWrap.style.display = 'none';
+        touchDraft();
+        refreshHeader();
+      },
+      onCustom: function () {
+        if (!state.draft || !state.draft[entry.name]) return;
         state.draft[entry.name]._variantCustom = true;
         variantCustomWrap.style.display = '';
         variantCustomInput.focus();
-        return;
-      }
-      state.draft[entry.name]._variantCustom = false;
-      state.draft[entry.name]._variantText = variantSelect.value;
-      variantCustomInput.value = variantSelect.value;
-      variantCustomWrap.style.display = 'none';
-      touchDraft();
-      refreshHeader();
+      },
     });
+    variantLabel.appendChild(variantSingleSel.wrap);
+    variantLabel.appendChild(variantCustomWrap);
+    variantCustomInput.addEventListener('input', function () { try { variantSingleSel.repaint(); } catch (err) {} });
     variantLabel.appendChild(el('span', 'field-hint', 'Choose from every preset — or (custom…) for your own level.'));
     grid.appendChild(variantLabel);
 
@@ -2909,6 +3177,7 @@
         collectDocDisabledMcps: collectDocDisabledMcps,
         mcpsFromOpencodeConfig: mcpsFromOpencodeConfig,
         modelsFromOpencodeConfig: modelsFromOpencodeConfig,
+        modelsFromSnapshotContent: modelsFromSnapshotContent,
         mergeSkillNames: mergeSkillNames,
         skillNamesFromEntries: skillNamesFromEntries,
         skillNamesFromInstalledSourcesText: skillNamesFromInstalledSourcesText,
@@ -2957,7 +3226,7 @@
 
   function boot() {
     try {
-      if (typeof console !== 'undefined' && console.info) console.info('[ps] build 1.6.1');
+      if (typeof console !== 'undefined' && console.info) console.info('[ps] build 1.6.3');
     } catch (err) {}
     if (typeof window !== 'undefined') {
       window.addEventListener('message', onHostMessage);

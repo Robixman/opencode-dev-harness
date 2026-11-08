@@ -1025,6 +1025,114 @@ preset_switcher_main() {
   done
 }
 
+# --- 4d. host-side model catalog snapshot for the preset-switcher panel -----
+# The panel is sandboxed to file reads under ~/.config/openchamber/**, so
+# publish the full managed OpenCode model catalog there:
+#   {"version":1,"updatedAt":"<ISO8601>","models":["provider/model", ...]}
+# Written atomically (tmp + mv). Fail-open: no server, no jq/opencode, or an
+# empty/parse-failing response leaves the last good snapshot untouched and
+# never blocks boot. One refresh after a short delay covers providers that
+# finish initializing just after the server becomes healthy.
+MODEL_SNAPSHOT_PATH="$OPENCHAMBER_DATA_DIR/preset-switcher-models.json"
+models_log() { printf '[harness][models] %s\n' "$*"; }
+
+model_snapshot_write() {
+  if ! command -v opencode >/dev/null 2>&1 \
+     || ! command -v jq >/dev/null 2>&1; then
+    models_log "opencode/jq unavailable; skipping model snapshot"
+    return 0
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    _ms_catalog=$(timeout 15 opencode api get /api/model 2>/dev/null) || _ms_catalog=""
+  else
+    _ms_catalog=$(opencode api get /api/model 2>/dev/null) || _ms_catalog=""
+  fi
+  if [ -z "$_ms_catalog" ]; then
+    models_log "could not read /api/model; keeping any existing snapshot"
+    unset _ms_catalog
+    return 0
+  fi
+
+  _ms_tmp=$(mktemp "${MODEL_SNAPSHOT_PATH}.XXXXXX" 2>/dev/null) || _ms_tmp=""
+  if [ -z "$_ms_tmp" ]; then
+    models_log "could not create a temporary file next to $MODEL_SNAPSHOT_PATH"
+    unset _ms_catalog
+    return 0
+  fi
+
+  # select(length > 0) makes jq exit without output on an empty catalog; the
+  # explicit length check below keeps that from replacing a good snapshot with
+  # an empty file.
+  if ! printf '%s' "$_ms_catalog" | jq -c '
+        [ .data[]?
+          | select((.providerID | type) == "string" and .providerID != "")
+          | ((.modelID // .id) // empty) as $model
+          | select(($model | type) == "string" and $model != "")
+          | (.providerID + "/" + $model)
+        ]
+        | unique
+        | sort
+        | select(length > 0)
+        | {version: 1, updatedAt: (now | todate), models: .}
+      ' >"$_ms_tmp" 2>/dev/null \
+     || [ ! -s "$_ms_tmp" ] \
+     || ! jq -e '(.models | length) > 0' "$_ms_tmp" >/dev/null 2>&1; then
+    rm -f "$_ms_tmp" 2>/dev/null || true
+    models_log "model catalog was empty or unreadable; keeping the last snapshot"
+    unset _ms_catalog _ms_tmp
+    return 0
+  fi
+
+  chmod 600 "$_ms_tmp" 2>/dev/null || true
+  if mv -f "$_ms_tmp" "$MODEL_SNAPSHOT_PATH" 2>/dev/null; then
+    models_log "model snapshot updated ($(jq '.models | length' "$MODEL_SNAPSHOT_PATH" 2>/dev/null) models -> $MODEL_SNAPSHOT_PATH)"
+  else
+    rm -f "$_ms_tmp" 2>/dev/null || true
+    models_log "could not replace $MODEL_SNAPSHOT_PATH; keeping the last snapshot"
+  fi
+  unset _ms_catalog _ms_tmp
+  return 0
+}
+
+preset_switcher_models_main() {
+  if [ -z "${OPENCHAMBER_DATA_DIR:-}" ]; then
+    models_log "OPENCHAMBER_DATA_DIR is empty; skipping model snapshot"
+    return 0
+  fi
+  if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
+    models_log "UI password is empty; skipping model snapshot"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    models_log "curl unavailable; skipping model snapshot"
+    return 0
+  fi
+
+  base="http://127.0.0.1:${OPENCHAMBER_PORT:-3000}"
+  tries=0
+  healthy=0
+  while [ "$tries" -lt 60 ]; do
+    if curl -fsS --max-time 2 "$base/health" 2>/dev/null | grep -qi 'ok'; then
+      healthy=1
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 2
+  done
+  if [ "$healthy" != "1" ]; then
+    models_log "server not healthy after 120s; skipping model snapshot"
+    return 0
+  fi
+
+  model_snapshot_write
+  # Providers can finish registering models just after the first request; one
+  # delayed refresh catches that without keeping a daemon around.
+  sleep 20
+  model_snapshot_write
+  return 0
+}
+
+
 # --- 5. start -------------------------------------------------------------
 if [ "$#" -gt 0 ]; then
   log "starting command: $*"
@@ -1062,6 +1170,10 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # Fail-open: register the preset-switcher extension and reload OpenCode when
 # its panel asks to apply a preset.
 ( preset_switcher_main ) &
+
+# Fail-open: publish the live OpenCode model catalog where the preset-switcher
+# panel can read it.
+( preset_switcher_models_main ) &
 
 # Fail-open: folder-install the PII Restore panel. Redaction itself is enforced
 # synchronously above by the plugin registration and stays fail-closed; this
