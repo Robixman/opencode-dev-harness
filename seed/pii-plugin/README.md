@@ -40,7 +40,7 @@ that never buffers the whole provider stream.
 | `tokenize.ts` | HMAC tokens, per-type normalisation, placeholder pass-through, URL protection, IP allowlist |
 | `redact.ts` | single span-merge/redaction pipeline shared by both seams |
 | `seams.ts` | primary/second-chance orchestration (Effect-free, used by `index.ts` and the self-test) |
-| `body-rewrite.ts` | second-chance JSON string-value walk, re-serialise, string fallback |
+| `body-rewrite.ts` | second-chance JSON string-value walk, re-serialise, string fallback; pattern redaction on every value, reverse-index rewrite on message-content paths only |
 | `vault.ts` | append-only AES-256-GCM JSONL vault, data-key files, rotation, exact lookup |
 | `audit.ts` | append-only audit JSONL with keyed `value_hmac` and no raw values |
 | `cache.ts` | LRU analysis cache and per-session part-skip set |
@@ -114,6 +114,17 @@ Two restore seams close that loop, both `enforce`-only:
   insertion. Each event fails open: an unexpected shape or parse error forwards
   the original bytes and logs a code-only line, so a restore bug can never fail
   the model call or trigger a provider retry.
+- **`session.http.request`** transforms the final serialized provider body with
+  the pattern engine (and IP/secret rules) on **every** JSON string value, but
+  applies the raw→token reverse-index rewrite only inside message-content paths
+  (`content`, `text`, `parts`, `system`, `systemInstruction`, `contents`,
+  `input`, `prompt`), hard-denying provider metadata keys (`model`, `modelId`,
+  `user`, `metadata`, …). The reverse index exists to re-tokenize restored
+  transcript values, which never appear in provider metadata — a model ID in
+  the `model` field is not a personal identifier, and rewriting it corrupts the
+  call (observed live: provider 400 on `model: "PERSON_...-flash"`). An
+  unparsable body falls back to string-level pattern redaction without the
+  reverse-index pass. It never aborts: on any failure the original body is sent.
 - **`tool.execute.before`** restores tokens in tool arguments before the tool
   runs (copy-on-write, never mutating the model-authored object). This covers
   subagent prompts, `edit.oldString` matching, shell commands and code-mode
@@ -255,6 +266,19 @@ prefix (`ECHO_ME=jana@…` → the 25-char address, marker kept), and a
 whitespace-separated ID label is stripped when the remainder still matches the
 value pattern (`SKU SKU-7781` → `SKU-7781`). Tightening only ever shrinks; a
 no-match returns the span unchanged so a detection is never dropped.
+
+One deliberate exception: sidecar spans of the NER family (`PERSON`,
+`LOCATION`, `ORG`) that are implausible as NER values — code-shaped fragments
+with structural punctuation, `_`, camelCase shape, or a letter ratio below 0.5
+— are dropped before merging and minting. General-domain `en_core_web_lg`
+labels code and identifiers as entity spans (observed live: `"glm-5.3"` minted
+as `PERSON`, `"hostRequest('service"` as `ORG`), and such values poison the
+vault and the raw→token reverse index permanently. Pattern-engine spans are
+never dropped; names with apostrophes, hyphens or dots (`O'Brien`,
+`Jean-Pierre`, `St. Mary's`) survive the filter. The same plausibility
+predicate is applied when the restore reverse index is seeded from the vault
+at boot, so already-vaulted junk code fragments stop reaching the provider
+copy without rewriting the append-only vault.
 
 The ad-hoc set sent with every `/analyze` call is the synced engine **plus the
 embedded recognizers**: the sidecar registry cannot know entities the harness
@@ -417,7 +441,8 @@ email/phone/person/public-IP/secret redaction, private-IP and URL retention,
 idempotent re-redaction, JSON body rewrite with key order, unparsable-body
 fallback, vault encryption/torn-tail/rotation/restore plus cross-instance
 refresh and the module singleton, audit redaction, cache/skip behaviour, the
-secret-protected loopback restore server with EADDRINUSE retry/rebind, the
+secret-protected loopback restore server with owner-probed EADDRINUSE
+retry/rebind (silent while another instance serves /health on the port), the
 diagnostics file and the 0600 restore-secret file, token restore (exact,
 duplicated-label repair, JSON escaping), streaming SSE restore across split
 tokens/CRLF/UTF-8, tool-input restore, and the vault-seeded re-tokenise index.
@@ -432,6 +457,14 @@ verification gate.
 - Detection is not complete; Presidio disclaims this too. Layering primary +
   second chance is the mitigation, not a guarantee.
 - NER name recall is the weakest tier; the embedded fallback has no NER at all.
+  NER-family sidecar spans additionally pass a plausibility filter before
+  minting (code-shaped values are dropped — see the sidecar contract above), a
+  deliberate recall trade to keep code and identifiers out of the vault and the
+  restore index. Real names containing structural punctuation can be missed
+  (for example an org name with brackets or an equals sign, or a person span
+  spanning a quoted parenthetical). A raw restored value adjacent to a hyphen
+  is no longer re-tokenised as a fragment (identifier-safe boundary); the full
+  value still is.
 - 48-bit tokens are pseudonyms: a collision is unlikely at install scale but
   theoretically possible. Tokens remain personal data.
 - Output restore widens what a model-authored tool call can reach: a `shell`

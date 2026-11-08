@@ -266,9 +266,12 @@ export class RetokenizeIndex {
     if (this.pattern === null) {
       const raws = [...this.values.keys()].sort((left, right) => right.length - left.length)
       // Word boundaries keep a short name ("Jan") out of longer words
-      // ("January") while still matching emails, phones and multi-word values.
+      // ("January"). A hyphen also counts as an attachment character so a
+      // fragment cannot corrupt identifiers or model IDs such as
+      // "glm-5.3-flash"; only the edges are tested, so a value that itself
+      // contains hyphens ("Jean-Pierre") still matches whole.
       this.pattern = new RegExp(
-        raws.map((raw) => `(?<![\\w])${escapeRegExp(raw)}(?![\\w])`).join("|"),
+        raws.map((raw) => `(?<![\\w-])${escapeRegExp(raw)}(?![\\w-])`).join("|"),
         "g",
       )
     }
@@ -301,13 +304,23 @@ const NER_TOKEN_PREFIXES = new Set([
   "SSN",
 ])
 
-export function seedRetokenizeIndex(index, vault) {
+/**
+ * @param {RetokenizeIndex} index
+ * @param {{tokens(): Iterable<string>, lookup(token: string): string | undefined}} vault
+ * @param {(type: string, raw: string) => boolean} [plausibility] optional
+ *   NER plausibility gate for the token's entity prefix. The module stays
+ *   dependency-free, so the caller supplies nerSpanPlausible(); a false result
+ *   skips the vault value instead of seeding a code fragment or model ID.
+ * @returns {number} number of values remembered
+ */
+export function seedRetokenizeIndex(index, vault, plausibility) {
   if (!index || !vault || typeof vault.tokens !== "function") return 0
   let seeded = 0
   for (const token of vault.tokens()) {
     const separator = token.indexOf("_")
     if (separator <= 0) continue
-    if (!NER_TOKEN_PREFIXES.has(token.slice(0, separator))) continue
+    const prefix = token.slice(0, separator)
+    if (!NER_TOKEN_PREFIXES.has(prefix)) continue
     let raw
     try {
       raw = vault.lookup(token)
@@ -315,6 +328,7 @@ export function seedRetokenizeIndex(index, vault) {
       continue
     }
     if (typeof raw !== "string" || raw === "") continue
+    if (typeof plausibility === "function" && !plausibility(prefix, raw)) continue
     index.remember(token, raw)
     seeded += 1
   }

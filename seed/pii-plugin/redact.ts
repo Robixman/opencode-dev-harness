@@ -4,7 +4,7 @@
  * what stops the two seams from drifting.
  */
 
-import { scan, tightenSidecarSpan } from "./patterns.ts"
+import { nerSpanPlausible, scan, tightenSidecarSpan } from "./patterns.ts"
 import { applyRedactions } from "./tokenize.ts"
 
 function normaliseSidecarHits(hits, text = "") {
@@ -34,6 +34,13 @@ function normaliseSidecarHits(hits, text = "") {
       // spans come from scan() and are already exact.
       const tightened = tightenSidecarSpan(text, hit.type, hit.start, hit.end)
       return { ...hit, start: tightened.start, end: tightened.end }
+    })
+    .filter((hit) => {
+      // NER sidecar hits are dropped here when they do not look like a name; a
+      // code fragment would otherwise become a durable vault entry and a
+      // retokenize seed. Only sidecar spans reach this function, so a
+      // pattern-engine detection is never dropped.
+      return nerSpanPlausible(hit.type, text.slice(hit.start, hit.end))
     })
 }
 

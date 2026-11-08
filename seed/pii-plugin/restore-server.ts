@@ -14,12 +14,39 @@ import { timingSafeEqual } from "node:crypto"
 import { extractTokens } from "./tokenize.ts"
 
 const MAX_BODY_BYTES = 256 * 1024
+const PROBE_TIMEOUT_MS = 300
 
 function safeEqual(left, right) {
   const a = Buffer.from(String(left ?? ""), "utf8")
   const b = Buffer.from(String(right ?? ""), "utf8")
   if (a.length !== b.length || a.length === 0) return false
   return timingSafeEqual(a, b)
+}
+
+/**
+ * Is a restore server alive on the fixed port? Other plugin instances of the
+ * same install compete for that port; an alive owner answers GET /health.
+ * Anything else (refusal, timeout, a non-restore listener) counts as "not
+ * alive" for the retry loop's logging decisions only.
+ */
+function probeOwnerAlive(host, port) {
+  return new Promise((resolve) => {
+    const done = (value) => resolve(Boolean(value))
+    try {
+      const request = http.request(
+        { host, port, path: "/health", method: "GET", timeout: PROBE_TIMEOUT_MS },
+        (response) => {
+          done(response.statusCode === 200)
+          response.resume()
+        },
+      )
+      request.on("timeout", () => request.destroy(new Error("probe timeout")))
+      request.on("error", () => done(false))
+      request.end()
+    } catch {
+      done(false)
+    }
+  })
 }
 
 function headerValue(request, name) {
@@ -217,10 +244,16 @@ function isAddressInUse(error) {
  * EADDRINUSE and must wait until the owner is disposed. Retries happen only for
  * EADDRINUSE — a missing vault or secret is fatal and reported once.
  *
+ * Logging cadence is owned here: onRetry runs only for report-worthy retries —
+ * the first EADDRINUSE attempt when no owner serves /health on the port, every
+ * 200th attempt of that unowned state, and once when an owner that had
+ * silenced the loop exits (cause.ownerGone). While an owner is alive the
+ * losing instances stay completely silent.
+ *
  * @param {object} options same as startRestoreServer, plus:
  * @param {number} [options.retryMs=500]
  * @param {(handle: object) => void} [options.onBound]
- * @param {(error: Error, attempt: number) => void} [options.onRetry]
+ * @param {(error: Error, attempt: number, cause?: {ownerGone?: boolean}) => void} [options.onRetry]
  * @param {(error: Error) => void} [options.onFatal]
  * @returns {{ stop: () => Promise<void>, whenBound: Promise<object|null> }}
  */
@@ -232,12 +265,14 @@ export function startRestoreServerWithRetry(options = {}) {
   const onBound = typeof options.onBound === "function" ? options.onBound : null
   const onRetry = typeof options.onRetry === "function" ? options.onRetry : null
   const onFatal = typeof options.onFatal === "function" ? options.onFatal : null
+  const probePort = Number.isInteger(options.port) ? options.port : 7331
 
   let stopped = false
   let handle = null
   let timer = null
   let attempt = 0
   let settled = false
+  let quiet = false
   let resolveBound
   const whenBound = new Promise((resolve) => {
     resolveBound = resolve
@@ -303,14 +338,29 @@ export function startRestoreServerWithRetry(options = {}) {
           return
         }
         if (isAddressInUse(error)) {
-          if (onRetry) {
-            try {
-              onRetry(error, attempt)
-            } catch {
-              // Best effort.
+          // Decide logging by owner state: an alive restore server (another
+          // plugin instance of this install) silences the loop until it exits.
+          probeOwnerAlive("127.0.0.1", probePort).then((alive) => {
+            if (stopped) {
+              finish(null)
+              return
             }
-          }
-          schedule()
+            if (alive) {
+              quiet = true
+              schedule()
+              return
+            }
+            const wasQuiet = quiet
+            quiet = false
+            if (onRetry && (wasQuiet || attempt === 1 || attempt % 200 === 0)) {
+              try {
+                onRetry(error, attempt, wasQuiet ? { ownerGone: true } : undefined)
+              } catch {
+                // Best effort.
+              }
+            }
+            schedule()
+          })
           return
         }
         stopped = true

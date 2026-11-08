@@ -20,7 +20,7 @@ import { LruCache, SessionSkip, cacheKey, hashText } from "./cache.ts"
 import { deriveRestoreSecret, writeRestoreSecretFile } from "./config.ts"
 import { restoreHttpResponse } from "./http-restore.ts"
 import { log, logPath } from "./log.ts"
-import { adHocRecognizers, fallbackEngine, loadPatternEngine, scan } from "./patterns.ts"
+import { adHocRecognizers, fallbackEngine, loadPatternEngine, nerSpanPlausible, scan } from "./patterns.ts"
 import { redactText } from "./redact.ts"
 import { RetokenizeIndex, restoreToolInput, restoreTokens, seedRetokenizeIndex } from "./restore-text.ts"
 import { startRestoreServer, startRestoreServerWithRetry } from "./restore-server.ts"
@@ -221,6 +221,61 @@ async function main() {
       twice.decisions.filter((decision) => decision.decision === "tokenize" || decision.decision === "block").length,
       0,
     )
+  })
+
+  await check("NER plausibility rejects code fragments and keeps real names", () => {
+    for (const junk of [
+      "hostRequest('service",
+      "DEGRADE_SECOND_CHANCE=0",
+      "OMO_SLIM_VERSION=3.0.6",
+      "credential.helper=!'/home",
+      "glm-5.3",
+    ]) {
+      assert.equal(nerSpanPlausible("PERSON", junk), false, `NER gate should reject ${junk}`)
+    }
+    for (const real of ["Jean-Pierre", "O'Brien", "St. Mary's", "Jana Nováková", "P&G", "3M"]) {
+      assert.equal(nerSpanPlausible("PERSON", real), true, `NER gate should keep ${real}`)
+      // ORGANIZATION normalises to ORG and must use the same gate.
+      assert.equal(nerSpanPlausible("ORGANIZATION", real), true)
+    }
+    assert.equal(nerSpanPlausible("LOCATION", "glm-5.3"), false)
+    // Parentheses are structural: a parenthetical label is a deliberate
+    // false-negative cost of the gate.
+    assert.equal(nerSpanPlausible("PERSON", "Muhammad Ali (boxer)"), false)
+    // Non-NER entity types are out of scope.
+    assert.equal(nerSpanPlausible("EMAIL", "a(b)@c.example"), true)
+  })
+
+  await check("sidecar NER plausibility drops code fragments but keeps pattern hits", () => {
+    const junk = "hostRequest('service"
+    const email = "jana@acme.example"
+    const text = `call ${junk} with ${email}`
+    const junkStart = text.indexOf(junk)
+    const emailStart = text.indexOf(email)
+    const result = redactText(text, {
+      engine,
+      tokenService,
+      sidecarHits: [
+        {
+          entity_type: "PERSON",
+          start: junkStart,
+          end: junkStart + junk.length,
+          score: 0.9,
+          rule: "spacy",
+        },
+        {
+          entity_type: "EMAIL_ADDRESS",
+          start: emailStart,
+          end: emailStart + email.length,
+          score: 0.95,
+          rule: "spacy",
+        },
+      ],
+    })
+    assert.equal(result.text.includes(junk), true, "implausible NER span must stay raw")
+    assert.equal(result.text.includes(email), false, "email span is pattern-backed and still tokenised")
+    assert.match(result.text, /EMAIL_[0-9A-F]{12}/)
+    assert.equal(result.text.includes("PERSON_"), false)
   })
 
   await check("body rewrite walks JSON values, preserves key order and flags second chance", () => {
@@ -594,6 +649,54 @@ async function main() {
     assert.equal(JSON.parse(result.body).messages[0].content, `contact ${personToken} please`)
   })
 
+  await check("second chance retokenization is scoped to content paths", () => {
+    const raw = "glm-5.3"
+    const token = tokenService.tokenFor("PERSON", raw)
+    const retokenize = (text) => (text.includes(raw) ? text.split(raw).join(token) : text)
+
+    const modelBody = JSON.stringify({ model: "glm-5.3-flash" })
+    const modelResult = rewriteBody(modelBody, { engine, tokenService, retokenize })
+    assert.equal(modelResult.retokenized, false)
+    assert.equal(modelResult.body, modelBody, "a model ID must stay byte-identical")
+
+    const messagesBody = JSON.stringify({ messages: [{ role: "user", content: `use ${raw}` }] })
+    const messagesResult = rewriteBody(messagesBody, { engine, tokenService, retokenize })
+    assert.equal(messagesResult.retokenized, true)
+    assert.equal(JSON.parse(messagesResult.body).messages[0].content, `use ${token}`)
+
+    const systemBody = JSON.stringify({ system: `you are ${raw}` })
+    assert.equal(rewriteBody(systemBody, { engine, tokenService, retokenize }).retokenized, true)
+
+    const metadataBody = JSON.stringify({ metadata: { content: raw } })
+    const metadataResult = rewriteBody(metadataBody, { engine, tokenService, retokenize })
+    assert.equal(metadataResult.retokenized, false, "a deny segment wins over a content segment")
+    assert.equal(metadataResult.body, metadataBody)
+
+    // An unparsable body has no paths, so retokenization is deliberately skipped.
+    const rawBody = `use ${raw}`
+    assert.equal(rewriteBody(rawBody, { engine, tokenService, retokenize }).retokenized, false)
+    assert.equal(rewriteBody(rawBody, { engine, tokenService, retokenize }).body, rawBody)
+
+    // Pattern redaction is still global, including the model field.
+    const emailResult = rewriteBody(JSON.stringify({ model: "a@b.com" }), { engine, tokenService })
+    assert.match(JSON.parse(emailResult.body).model, /^EMAIL_[0-9A-F]{12}$/)
+  })
+
+  await check("retokenize boundaries never rewrite a value adjacent to a hyphen", () => {
+    const modelIndex = new RetokenizeIndex()
+    const modelToken = tokenService.tokenFor("PERSON", "glm-5.3")
+    modelIndex.remember(modelToken, "glm-5.3")
+    assert.equal(modelIndex.apply("glm-5.3-flash"), "glm-5.3-flash")
+    assert.equal(modelIndex.apply("glm-5.3"), modelToken)
+
+    const nameIndex = new RetokenizeIndex()
+    const nameToken = tokenService.tokenFor("PERSON", "Jean-Pierre")
+    nameIndex.remember(nameToken, "Jean-Pierre")
+    assert.equal(nameIndex.apply("Jean-Pierre met Ana."), `${nameToken} met Ana.`)
+    assert.equal(nameIndex.apply("jean-pierre"), "jean-pierre", "matching stays case-sensitive")
+    assert.equal(nameIndex.apply("Jean-"), "Jean-")
+  })
+
   await check("tool input restore is copy-on-write and retokenises restored values on the next request", async () => {
     const dir = join(tempRoot, "restore-tool")
     const vault = new VaultStore(dir)
@@ -660,6 +763,21 @@ async function main() {
     // Pattern-covered entities are intentionally re-minted by the pattern engine.
     assert.equal(index.apply("seed@example.com"), "seed@example.com")
     assert.equal(vault.tokens?.().length >= 2, true)
+  })
+
+  await check("restore index seeding skips implausible NER raws when a predicate is supplied", () => {
+    const dir = join(tempRoot, "restore-seed-plausible")
+    const vault = new VaultStore(dir)
+    const rawName = "Orlaith Ni Bhraonain"
+    const nameToken = tokenService.tokenFor("PERSON", rawName)
+    const junkToken = tokenService.tokenFor("PERSON", "glm-5.3")
+    vault.append(nameToken, rawName)
+    vault.append(junkToken, "glm-5.3")
+    const index = new RetokenizeIndex()
+    const seeded = seedRetokenizeIndex(index, vault, nerSpanPlausible)
+    assert.equal(seeded, 1, "an implausible vault value is not seeded")
+    assert.equal(index.apply(`hello ${rawName}`), `hello ${nameToken}`)
+    assert.equal(index.apply("hello glm-5.3"), "hello glm-5.3")
   })
 
   await check("audit records keyed value_hmac, includes mode in policy_version, never raw", () => {
@@ -764,6 +882,7 @@ async function main() {
     const port = owner.port
     let bound = null
     let retryAttempts = 0
+    let ownerGoneReports = 0
     const loop = startRestoreServerWithRetry({
       vault,
       secret: "retry-secret",
@@ -772,8 +891,9 @@ async function main() {
       onBound: (handle) => {
         bound = handle
       },
-      onRetry: () => {
+      onRetry: (_error, _attempt, cause) => {
         retryAttempts += 1
+        if (cause && cause.ownerGone) ownerGoneReports += 1
       },
     })
     let whenBoundSettled = false
@@ -784,7 +904,7 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 300))
     assert.equal(whenBoundSettled, false, "must not bind while the port is held")
     assert.equal(bound, null)
-    assert.equal(retryAttempts > 0, true, "EADDRINUSE must trigger retries")
+    assert.equal(retryAttempts, 0, "with a live /health owner the retry loop stays silent")
     await owner.close()
     const rebound = await Promise.race([
       observer,
@@ -795,6 +915,57 @@ async function main() {
       }),
     ])
     assert.ok(rebound, "whenBound resolves with the server handle")
+    assert.equal(rebound.port, port)
+    assert.equal(bound, rebound)
+    assert.equal(ownerGoneReports <= 1, true, "an owner exit is reported at most once")
+    await loop.stop()
+    assert.equal(rebound.server.listening, false, "stop() closes the owned server")
+  })
+
+  await check("restore server reports a healthless port holder once, then takes over", async () => {
+    const dir = join(tempRoot, "restore-retry-healthless")
+    const vault = new VaultStore(dir)
+    // Hold the port with a listener that serves no /health endpoint; the retry
+    // loop must report the first EADDRINUSE and stay silent afterwards.
+    const holder = http.createServer()
+    await new Promise((resolve, reject) => {
+      holder.once("error", reject)
+      holder.listen(0, "127.0.0.1", () => resolve())
+    })
+    const port = holder.address().port
+    let bound = null
+    const reports = []
+    const loop = startRestoreServerWithRetry({
+      vault,
+      secret: "retry-secret",
+      port,
+      retryMs: 40,
+      onBound: (handle) => {
+        bound = handle
+      },
+      onRetry: (_error, attempt, cause) => {
+        reports.push({ attempt, ownerGone: Boolean(cause && cause.ownerGone) })
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(bound, null, "the port stays held by the healthless listener")
+    assert.ok(reports.some((entry) => entry.attempt === 1), "the first failed attempt is reported")
+    assert.equal(
+      reports.filter((entry) => entry.ownerGone).length,
+      0,
+      "no owner-gone report while the holder never served /health",
+    )
+    await new Promise((resolve, reject) => {
+      holder.close(() => resolve())
+      setTimeout(() => reject(new Error("holder close timed out")), 1000)
+    })
+    const rebound = await Promise.race([
+      loop.whenBound,
+      new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error("retry loop did not settle")), 3000)
+      }),
+    ])
+    assert.ok(rebound, "the loop takes over once the holder releases the port")
     assert.equal(rebound.port, port)
     assert.equal(bound, rebound)
     await loop.stop()

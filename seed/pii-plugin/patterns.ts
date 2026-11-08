@@ -502,7 +502,8 @@ const ID_VALUE = new Map([
  * the canonical entity type, never the recognizer name.
  *
  * Shrink-only by contract: any no-match or invalid input is returned unchanged,
- * so a detection is never dropped or expanded.
+ * so a detection is never dropped or expanded here. Callers may still drop the
+ * tightened sidecar span on the NER plausibility gate (nerSpanPlausible()).
  */
 export function tightenSidecarSpan(text, type, start, end) {
   const input = String(text ?? "")
@@ -641,6 +642,41 @@ function validateSpan(entity, raw) {
     default:
       return true
   }
+}
+
+/**
+ * Plausibility gate for sidecar NER hits of PERSON, LOCATION and ORG.
+ *
+ * spaCy mislabels code fragments and model IDs as names ("hostRequest(",
+ * "DEGRADE_SECOND_CHANCE=0", "glm-5.3"). Minting one is expensive: the vault is
+ * append-only and encrypted, and the value is seeded into the retokenize index,
+ * so a bad span both pollutes the vault and rewrites identifiers later. This
+ * gate runs on sidecar NER spans only; pattern-engine spans are exact by
+ * construction and are never subject to it.
+ *
+ * Rejects structural punctuation, SCREAMING_SNAKE fragments, camelCase and
+ * values shorter than two characters, plus values whose letter ratio is below
+ * 0.5 ("glm-5.3" is 0.43; "3M" is exactly 0.5 and survives).
+ *
+ * Deliberate false-passes: O'Brien, Jean-Pierre, St. Mary's and P&G keep their
+ * apostrophe, hyphen, dot and ampersand, and "/" is not rejected. Deliberate
+ * false-negative cost: a parenthetical label such as "Muhammad Ali (boxer)" is
+ * dropped along with the code fragments. That recall trade is accepted because
+ * a dropped span only leaves text raw, while a false token persists a durable
+ * vault entry and can corrupt a model ID or identifier downstream.
+ */
+export function nerSpanPlausible(type, value) {
+  const canonical = canonicalEntityType(type)
+  if (canonical !== "PERSON" && canonical !== "LOCATION" && canonical !== "ORG") return true
+  const raw = String(value ?? "")
+  if (raw.length < 2) return false
+  // Structural code punctuation; apostrophe is intentionally absent so names
+  // such as O'Brien and St. Mary's pass.
+  if (/[(){}\[\]"`=<>;\\|]/.test(raw)) return false
+  if (raw.includes("_")) return false
+  if (/^[a-z][a-z0-9]*[A-Z]/.test(raw)) return false
+  const letters = (raw.match(/[A-Za-z]/g) ?? []).length
+  return letters / raw.length >= 0.5
 }
 
 export function scan(text, engine) {

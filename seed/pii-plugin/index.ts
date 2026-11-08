@@ -35,7 +35,7 @@ import {
 import { startHeartbeat } from "./heartbeat.ts"
 import { restoreHttpResponse } from "./http-restore.ts"
 import { log } from "./log.ts"
-import { adHocRecognizers, loadPatternEngine } from "./patterns.ts"
+import { adHocRecognizers, loadPatternEngine, nerSpanPlausible } from "./patterns.ts"
 import { startRestoreServerWithRetry } from "./restore-server.ts"
 import { runPrimarySeam, runSecondChance, safeError } from "./seams.ts"
 import {
@@ -139,7 +139,9 @@ export default {
         tokenService,
       })
       const retokenizeIndex = new RetokenizeIndex()
-      const seeded = seedRetokenizeIndex(retokenizeIndex, vault)
+      // A vault may hold NER spans minted before the plausibility gate existed;
+      // do not seed a code fragment or model ID back into the index.
+      const seeded = seedRetokenizeIndex(retokenizeIndex, vault, nerSpanPlausible)
       if (seeded > 0) log(`restore index seeded with ${seeded} entity value(s)`)
       const retokenize = (text) => retokenizeIndex.apply(text)
       const engineResult = yield* Effect.promise(() =>
@@ -216,12 +218,16 @@ export default {
           port: config.restorePort,
           mode: config.mode,
           onBound: (handle) => log(`restore server listening on ${handle.host}:${handle.port}`),
-          onRetry: (error, attempt) => {
-            // Log the first retry and then only every 20th to avoid log spam
-            // while a superseded instance still holds the port.
-            if (attempt === 1 || attempt % 20 === 0) {
-              log(`restore server retry ${attempt} (${safeError(error)})`)
+          onRetry: (error, attempt, cause) => {
+            // The retry loop owns the cadence (silent while an owner serves
+            // /health on the port); every call that arrives here is reportable.
+            if (cause && cause.ownerGone) {
+              log(
+                `restore server owner exited; retaking the port after ${attempt} attempt(s)`,
+              )
+              return
             }
+            log(`restore server retry ${attempt} (${safeError(error)})`)
           },
           onFatal: (error) => log(`restore server unavailable (${safeError(error)})`),
         })
