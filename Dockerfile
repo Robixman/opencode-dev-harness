@@ -12,7 +12,7 @@ ARG OMO_SLIM_PRESET=default-go
 ARG BUN_VERSION=1.4.4
 # Stack version: keep the default in sync with the VERSION file. Baked into
 # the image as an OCI label and /opt/harness/VERSION.
-ARG HARNESS_VERSION=0.0.1
+ARG HARNESS_VERSION=0.1.0
 # Default small model baked into the seed config (session titles + background
 # tasks). Without it OpenChamber tier-scans the session provider, which is
 # where `gpt-6-luna` came from. Runtime `HARNESS_SMALL_MODEL*` env vars

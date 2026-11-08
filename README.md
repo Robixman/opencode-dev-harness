@@ -1,6 +1,6 @@
 # AI harness stack
 
-Stack version: `0.0.1` (see `VERSION`).
+Stack version: `0.1.0` (see `VERSION`).
 
 Two containers that together run a complete OpenCode coding harness:
 
