@@ -96,6 +96,7 @@ services:
       # the image so edits take effect on the next container start.
       - ./extensions/preset-switcher:/opt/harness/extensions/preset-switcher:ro
       - ./extensions/pii-restore:/opt/harness/extensions/pii-restore:ro
+      - ./extensions/pii-audit:/opt/harness/extensions/pii-audit:ro
       - ./seed/pii-plugin:/opt/harness/pii-plugin:ro
     working_dir: /workspace
     healthcheck:

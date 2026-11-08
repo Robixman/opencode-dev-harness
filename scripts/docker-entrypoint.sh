@@ -603,6 +603,121 @@ pii_restore_main() {
   return 0
 }
 
+# --- 3b-2. PII Audit Log reader panel ---------------------------------------
+# Fail-open job: installs the pii-audit read-only extension (tail-first reader
+# of the plugin's audit.jsonl + /restore forwarder). A missing UI password or
+# an older OpenChamber must not stop redaction, which the plugin enforces.
+pii_audit_log() { printf '[harness][pii-audit] %s\n' "$*"; }
+
+pii_audit_main() {
+  PII_AUDIT_ID="pii-audit"
+  PII_AUDIT_DIR="/opt/harness/extensions/pii-audit"
+
+  if [ "$PII_MODE" = "off" ]; then
+    pii_audit_log "PII mode is off; skipping extension install"
+    return 0
+  fi
+  if [ ! -d "$PII_AUDIT_DIR" ]; then
+    pii_audit_log "extension folder $PII_AUDIT_DIR is missing; skipping"
+    return 0
+  fi
+  if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
+    pii_audit_log "OPENCHAMBER_UI_PASSWORD is empty; skipping extension install"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    pii_audit_log "curl/jq unavailable; skipping extension install"
+    return 0
+  fi
+
+  base="http://127.0.0.1:${OPENCHAMBER_PORT:-3000}"
+
+  tries=0
+  healthy=0
+  while [ "$tries" -lt 60 ]; do
+    if curl -fsS --max-time 2 "$base/health" 2>/dev/null | grep -qi 'ok'; then
+      healthy=1
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 2
+  done
+  if [ "$healthy" != "1" ]; then
+    pii_audit_log "server not healthy after 120s; skipping extension install"
+    return 0
+  fi
+
+  cookie_jar=$(mktemp "${TMPDIR:-/tmp}/oc-pii-audit.XXXXXX") || {
+    pii_audit_log "could not create cookie jar; skipping extension install"
+    return 0
+  }
+  chmod 600 "$cookie_jar" 2>/dev/null || true
+  trap 'rm -f "$cookie_jar"' 0 1 2 15
+
+  if ! pa_login_json=$(jq -n --arg password "$OPENCHAMBER_UI_PASSWORD" '{password:$password}' 2>/dev/null) \
+     || ! printf '%s' "$pa_login_json" | curl -fsS --max-time 10 -c "$cookie_jar" \
+          -H 'Content-Type: application/json' --data-binary @- \
+          "$base/auth/session" >/dev/null 2>&1; then
+    pii_audit_log "UI login failed; install PII Audit Log from Settings -> Extensions"
+    return 0
+  fi
+
+  guests_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || guests_json=""
+  if [ -z "$guests_json" ]; then
+    pii_audit_log "could not list extensions; leaving install to Settings -> Extensions"
+  elif printf '%s' "$guests_json" | jq -e --arg id "$PII_AUDIT_ID" \
+       '.guests[]? | select(.id == $id)' >/dev/null 2>&1; then
+    pii_audit_log "extension already installed"
+  else
+    pa_install_json=$(jq -n --arg path "$PII_AUDIT_DIR" '{path:$path}' \
+      | curl -sS --max-time 30 -b "$cookie_jar" -H 'Content-Type: application/json' \
+          --data-binary @- "$base/api/guests" 2>/dev/null) || pa_install_json=""
+    if printf '%s' "$pa_install_json" | jq -e --arg id "$PII_AUDIT_ID" \
+         '.guest.id == $id' >/dev/null 2>&1; then
+      pii_audit_log "installed $PII_AUDIT_DIR"
+    else
+      pii_audit_log "folder install failed; install PII Audit Log from Settings -> Extensions"
+    fi
+  fi
+
+  # Approve exactly what the manifest requests; a partial list is refused.
+  guests_json=$(curl -fsS --max-time 10 -b "$cookie_jar" "$base/api/guests" 2>/dev/null) || guests_json=""
+  pa_row=$(printf '%s' "$guests_json" | jq -c --arg id "$PII_AUDIT_ID" \
+    '.guests[]? | select(.id == $id)' 2>/dev/null) || pa_row=""
+  if [ -z "$pa_row" ] || [ "$pa_row" = "null" ]; then
+    pii_audit_log "extension not listed; approve it in Settings -> Extensions"
+  elif printf '%s' "$pa_row" | jq -e \
+       '((.capabilities.requested // []) | length) > 0
+        and (((.capabilities.granted // []) | sort) == ((.capabilities.requested // []) | sort))' \
+       >/dev/null 2>&1; then
+    pii_audit_log "capabilities already granted"
+  else
+    pa_requested=$(printf '%s' "$pa_row" | jq -c '.capabilities.requested // []' 2>/dev/null) || pa_requested="[]"
+    if [ "$pa_requested" = "[]" ]; then
+      pii_audit_log "manifest requests no capabilities"
+    else
+      pa_grant_json=$(jq -n --argjson granted "$pa_requested" '{granted:$granted}') || pa_grant_json=""
+      if [ -n "$pa_grant_json" ] \
+         && printf '%s' "$pa_grant_json" | curl -fsS --max-time 10 -b "$cookie_jar" \
+              -X PUT -H 'Content-Type: application/json' --data-binary @- \
+              "$base/api/guests/$PII_AUDIT_ID/capabilities" >/dev/null 2>&1; then
+        pii_audit_log "granted capabilities: $pa_requested"
+      else
+        pii_audit_log "capability approval failed; approve the extension in Settings -> Extensions"
+      fi
+    fi
+  fi
+
+  # The /restore forwarder in the service uses the same restore secret the
+  # pii-restore service reads; the reveal switch fails closed without it.
+  if [ "$PII_MODE" = "enforce" ] && ! pii_nonempty "$PII_RESTORE_SECRET"; then
+    pii_audit_log "restore secret absent; the reveal switch will fail closed"
+  elif pii_nonempty "$PII_RESTORE_SECRET"; then
+    pii_audit_log "restore secret is in the OpenCode env; the plugin writes ~/.local/share/pii-plugin/restore.secret for the guest service"
+  fi
+  return 0
+}
+
 # --- 3c. small model default (session titles + background tasks) -----------
 # HARNESS_SMALL_MODEL/HARNESS_SMALL_MODEL_VARIANT (compose/.env) pin the model
 # OpenChamber + OpenCode use for session titles. Without them OpenChamber falls
@@ -1179,5 +1294,9 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # synchronously above by the plugin registration and stays fail-closed; this
 # job only adds the UI affordance for mapping tokens back.
 ( pii_restore_main ) &
+
+# Fail-open: folder-install the PII Audit Log reader panel (audit.jsonl tail
+# reader + reveal switch over the same loopback forwarder as PII Restore).
+( pii_audit_main ) &
 
 exec openchamber serve --host "$OPENCHAMBER_HOST" --port "$OPENCHAMBER_PORT" --foreground

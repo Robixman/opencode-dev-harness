@@ -11,6 +11,7 @@
 
 import http from "node:http"
 import { timingSafeEqual } from "node:crypto"
+import { recordRestore } from "./audit.ts"
 import { extractTokens } from "./tokenize.ts"
 
 const MAX_BODY_BYTES = 256 * 1024
@@ -106,6 +107,8 @@ function send(response, status, payload) {
  * @param {number} [options.port]
  * @param {string} [options.host]
  * @param {string} [options.mode]
+ * @param {object} [options.audit] AuditLog for `direction: restore` rows
+ * @param {object} [options.tokenService] used to recompute value_hmac
  */
 export function startRestoreServer(options = {}) {
   const vault = options.vault
@@ -120,6 +123,20 @@ export function startRestoreServer(options = {}) {
   const host = "127.0.0.1"
   const port = Number.isInteger(options.port) ? options.port : 7331
   const mode = options.mode || "enforce"
+
+  // A lookup is a restore event. Audit is best-effort: a broken journal must
+  // not turn a successful restore into a 500.
+  const auditRestore = (token, value) => {
+    try {
+      recordRestore(options.audit, options.tokenService, { token, raw: value }, {
+        seam: "restore.server",
+        rule: "restore",
+        keyId: vault.keyId,
+      })
+    } catch {
+      // Journal errors are diagnostics-only at this boundary.
+    }
+  }
 
   const server = http.createServer(async (request, response) => {
     try {
@@ -144,6 +161,7 @@ export function startRestoreServer(options = {}) {
           return
         }
         const value = vault.lookup(token)
+        if (value !== undefined) auditRestore(token, value)
         send(response, 200, { restored: value === undefined ? {} : { [token]: value } })
         return
       }
@@ -178,7 +196,9 @@ export function startRestoreServer(options = {}) {
       const restored = {}
       for (const token of requested) {
         const value = vault.lookup(token)
-        if (value !== undefined) restored[token] = value
+        if (value === undefined) continue
+        restored[token] = value
+        auditRestore(token, value)
       }
       const result = { restored }
       if (typeof payload.text === "string") {

@@ -803,8 +803,100 @@ async function main() {
     assert.equal(entry.policy_version, "pii-v1:shadow")
     assert.match(entry.value_hmac, /^[0-9a-f]{64}$/)
     assert.equal(entry.key_id, "dk_test")
+    // Omitted direction is a mint row; old readers keep working.
+    assert.equal(entry.direction, "mint")
     assert.equal(JSON.parse(line.trim()).mode, "shadow")
     assert.equal(statSync(join(dir, "audit.jsonl")).mode & 0o777, 0o600)
+  })
+
+  await check("restore is audited with direction=restore, the mint value_hmac and no raw value", async () => {
+    const dir = join(tempRoot, "restore-audit")
+    const vault = new VaultStore(dir)
+    const audit = new AuditLog(join(dir, "audit.jsonl"), {
+      mode: "enforce",
+      policyVersion: "pii-v1:enforce",
+      tokenService,
+    })
+    const raw = "restore-audit@example.com"
+    const token = tokenService.tokenFor("EMAIL", raw)
+    vault.append(token, raw)
+    const mint = audit.record(
+      {
+        entity_type: "EMAIL",
+        token,
+        decision: "tokenize",
+        rule: "email",
+        score: 0.9,
+        raw,
+      },
+      { sessionId: "ses-mint", seam: "context", rule: "primary", keyId: vault.keyId },
+    )
+
+    const handle = await startRestoreServer({
+      vault,
+      secret: "restore-audit-secret",
+      host: "127.0.0.1",
+      port: 0,
+      mode: "enforce",
+      audit,
+      tokenService,
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/restore`, {
+        method: "POST",
+        headers: {
+          "x-harness-pii-secret": "restore-audit-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ tokens: [token] }),
+      })
+      assert.equal(response.status, 200)
+      const payload = await response.json()
+      assert.equal(payload.restored[token], raw)
+    } finally {
+      await handle.close()
+    }
+
+    // The http.response seam goes through the same audit path and carries the
+    // session that produced the response.
+    const event = {
+      sessionID: "ses-restore-http",
+      response: new Response(JSON.stringify({ text: `mail ${token}` }), {
+        headers: { "content-type": "application/json" },
+      }),
+    }
+    restoreHttpResponse(event, {
+      vault,
+      audit,
+      tokenService,
+      retokenizeIndex: new RetokenizeIndex(),
+    })
+    const restored = await event.response.json()
+    assert.equal(restored.text, `mail ${raw}`)
+
+    const text = readFileSync(join(dir, "audit.jsonl"), "utf8")
+    const rows = text
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line))
+    const mintRow = rows.find((row) => row.direction === "mint" && row.token === token)
+    const serverRow = rows.find(
+      (row) => row.direction === "restore" && row.token === token && row.seam === "restore.server",
+    )
+    const httpRow = rows.find(
+      (row) => row.direction === "restore" && row.token === token && row.seam === "http.response",
+    )
+    assert.ok(mintRow, "mint row missing")
+    assert.ok(serverRow, "restore server row missing")
+    assert.ok(httpRow, "http.response row missing")
+    assert.equal(mintRow.value_hmac, mint.value_hmac)
+    assert.equal(serverRow.value_hmac, mintRow.value_hmac, "restore must join the mint row by value_hmac")
+    assert.equal(serverRow.decision, "tokenize", "restore keeps the tokenize decision")
+    assert.equal(serverRow.entity_type, "EMAIL")
+    assert.equal(serverRow.session_id, null)
+    assert.equal(httpRow.value_hmac, mintRow.value_hmac)
+    assert.equal(httpRow.session_id, "ses-restore-http")
+    assert.equal(text.includes(raw), false, "audit output must never contain the raw value")
   })
 
   await check("cache is LRU and skip set is per session", () => {

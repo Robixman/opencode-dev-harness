@@ -355,6 +355,7 @@ it (those tokens become unrestorable).
   "key_id": "dk_0123456789abcdef",
   "session_id": "ses_…",
   "seam": "context",
+  "direction": "mint",
   "rule": "primary",
   "decision": "tokenize",
   "entity_type": "EMAIL",
@@ -366,7 +367,10 @@ it (those tokens become unrestorable).
 ```
 
 Raw values are never written. `value_hmac` is a keyed HMAC over the normalised
-value. `policy_version` includes the mode. Second-chance entries use
+value, so a `direction: restore` row (a token turned back into its raw value at
+an output boundary) joins the `direction: mint` row that created the mapping.
+An absent `direction` is a mint row. `policy_version` includes the mode.
+Second-chance entries use
 `"seam":"http.request"`, `"rule":"second_chance"`. The vault append always
 happens before the matching audit append.
 

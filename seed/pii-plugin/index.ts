@@ -24,7 +24,7 @@
  */
 
 import { Effect } from "effect"
-import { AuditLog } from "./audit.ts"
+import { AuditLog, recordRestore } from "./audit.ts"
 import { LruCache, SessionSkip } from "./cache.ts"
 import {
   deriveRestoreSecret,
@@ -100,7 +100,20 @@ function toolHook(event, runtime) {
       }
       const next = restoreToolInput(event.input, {
         restore: (text) => restoreTokens(text, runtime.vault),
-        onRestore: (token, raw) => runtime.retokenizeIndex.remember(token, raw),
+        onRestore: (token, raw) => {
+          runtime.retokenizeIndex.remember(token, raw)
+          try {
+            recordRestore(runtime.audit, runtime.tokenService, { token, raw }, {
+              sessionId: event.sessionID === undefined ? undefined : String(event.sessionID),
+              seam: "tool.execute.before",
+              rule: "restore",
+              keyId: runtime.vault?.keyId,
+            })
+          } catch {
+            // A broken journal must not leave a tool input half-restored.
+            log("tool input restore audit skipped")
+          }
+        },
       })
       if (next !== event.input) event.input = next
     } catch (error) {
@@ -217,6 +230,8 @@ export default {
           host: config.restoreHost,
           port: config.restorePort,
           mode: config.mode,
+          audit,
+          tokenService,
           onBound: (handle) => log(`restore server listening on ${handle.host}:${handle.port}`),
           onRetry: (error, attempt, cause) => {
             // The retry loop owns the cadence (silent while an owner serves

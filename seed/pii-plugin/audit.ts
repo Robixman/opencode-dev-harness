@@ -12,6 +12,7 @@
 
 import { dirname, join } from "node:path"
 import { appendLineSync, ensureDir } from "./config.ts"
+import { entityTypeForToken } from "./tokenize.ts"
 
 export class AuditLog {
   constructor(path, options = {}) {
@@ -31,6 +32,7 @@ export class AuditLog {
    * @param {string} context.keyId vault data-key id
    * @param {string} [context.decisionOverride]
    * @param {boolean} [context.degraded]
+   * @param {"mint"|"restore"} [context.direction] defaults to "mint"
    */
   record(decision, context = {}) {
     const entityType = decision?.entity_type ?? decision?.type ?? "PII"
@@ -45,6 +47,7 @@ export class AuditLog {
       key_id: context.keyId ?? null,
       session_id: context.sessionId ?? null,
       seam: context.seam ?? null,
+      direction: context.direction === "restore" ? "restore" : "mint",
       rule: context.rule ?? "primary",
       decision: context.decisionOverride ?? decision?.decision ?? "unknown",
       entity_type: entityType,
@@ -65,4 +68,38 @@ export class AuditLog {
     }
     return written
   }
+}
+
+/**
+ * Write a restore event for one token that was turned back into its raw value.
+ *
+ * The row keeps the mint row's decision (`tokenize`) and recomputes value_hmac
+ * with the same keyed function the tokenizer used, so mint and restore rows for
+ * one value correlate. Only token/value_hmac are persisted; `raw` is never
+ * serialised by AuditLog.
+ *
+ * @param {AuditLog|undefined} audit
+ * @param {{valueHmac?: (type: string, raw: string) => string}|undefined} tokenService
+ * @param {{token: string, raw: string, entityType?: string}} item
+ * @param {object} [context] seam/sessionId/rule/keyId
+ */
+export function recordRestore(audit, tokenService, item, context = {}) {
+  if (!audit || typeof audit.record !== "function") return undefined
+  const token = typeof item?.token === "string" ? item.token : null
+  const raw = typeof item?.raw === "string" ? item.raw : ""
+  const entityType = item?.entityType ?? entityTypeForToken(token)
+  const valueHmac =
+    tokenService && typeof tokenService.valueHmac === "function"
+      ? tokenService.valueHmac(entityType, raw)
+      : undefined
+  return audit.record(
+    {
+      entity_type: entityType,
+      token,
+      raw,
+      decision: "tokenize",
+      value_hmac: valueHmac,
+    },
+    { ...context, direction: "restore" },
+  )
 }

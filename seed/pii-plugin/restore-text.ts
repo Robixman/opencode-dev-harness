@@ -60,9 +60,9 @@ function escapeJsonString(text) {
  * the longest known suffix (leftmost split). The hex tail never changes, so a
  * wrong repair needs two minted tokens with the same 48-bit tail.
  */
-function resolveRestoredToken(token, vault) {
+function resolveRestoredTokenInfo(token, vault) {
   const direct = vault.lookup(token)
-  if (direct !== undefined) return direct
+  if (direct !== undefined) return { token, raw: direct }
   const underscore = token.lastIndexOf("_")
   if (underscore <= 0 || underscore >= token.length - 1) return undefined
   const label = token.slice(0, underscore)
@@ -79,9 +79,15 @@ function resolveRestoredToken(token, vault) {
       continue
     }
     const raw = vault.lookup(candidate)
-    if (raw !== undefined) return raw
+    // Report the vault-known token, not the duplicated-label copy: audit rows
+    // must join back to the mint row that created the mapping.
+    if (raw !== undefined) return { token: candidate, raw }
   }
   return undefined
+}
+
+function resolveRestoredToken(token, vault) {
+  return resolveRestoredTokenInfo(token, vault)?.raw
 }
 
 /**
@@ -98,12 +104,13 @@ export function restoreTokens(text, vault, options = {}) {
   const restore = []
   const escape = options.jsonEscape === true
   const output = input.replace(TOKEN_SHAPE_GLOBAL, (hit) => {
-    const raw = resolveRestoredToken(hit, vault)
-    if (raw === undefined) return hit
-    restore.push({ token: hit, raw })
+    const match = resolveRestoredTokenInfo(hit, vault)
+    if (match === undefined) return hit
+    const { token, raw } = match
+    restore.push({ token, raw })
     if (typeof options.onRestore === "function") {
       try {
-        options.onRestore(hit, raw)
+        options.onRestore(token, raw)
       } catch {
         // Restore must never fail the stream because a bookkeeping callback threw.
       }

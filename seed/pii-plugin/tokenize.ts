@@ -167,6 +167,24 @@ export function canonicalEntityType(raw) {
   return TYPE_ALIASES.get(key) || key
 }
 
+/** Reverse of TOKEN_PREFIX for restore-time audit rows (prefix -> entity type). */
+const TYPE_FOR_TOKEN_PREFIX = new Map(
+  [...TOKEN_PREFIX.entries()].map(([type, prefix]) => [prefix, type]),
+)
+
+/**
+ * Entity type implied by a minted token's label. Restore paths hold only the
+ * vault token, so the audit row's entity_type (and therefore its value_hmac)
+ * must be rebuilt from that label.
+ */
+export function entityTypeForToken(token) {
+  const text = String(token ?? "")
+  const separator = text.indexOf("_")
+  if (separator <= 0) return "PII"
+  const prefix = text.slice(0, separator).toUpperCase()
+  return TYPE_FOR_TOKEN_PREFIX.get(prefix) ?? canonicalEntityType(prefix)
+}
+
 export function tokenPrefixFor(type) {
   const canonical = canonicalEntityType(type)
   const mapped = TOKEN_PREFIX.get(canonical)

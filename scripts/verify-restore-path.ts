@@ -90,7 +90,12 @@ function readAuditTokens(path) {
     if (line.trim() === '') continue
     try {
       const entry = JSON.parse(line)
-      if (entry && entry.decision === 'tokenize' && typeof entry.token === 'string') seen.add(entry.token)
+      // Restore rows reuse decision=tokenize for the same token. Reading them
+      // as mint rows would double-count (and could add a repaired-label token),
+      // so keep this probe on mint rows: absent direction means mint.
+      if (entry && entry.direction !== 'restore' && entry.decision === 'tokenize' && typeof entry.token === 'string') {
+        seen.add(entry.token)
+      }
     } catch {}
   }
   return [...seen]

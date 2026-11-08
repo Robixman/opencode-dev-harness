@@ -19,6 +19,7 @@
  * and a code-only line is logged (never a raw value or token).
  */
 
+import { recordRestore } from "./audit.ts"
 import { log } from "./log.ts"
 import {
   STREAMED_FIELDS,
@@ -28,6 +29,27 @@ import {
 } from "./restore-text.ts"
 
 const encoder = new TextEncoder()
+
+/**
+ * Bookkeeping for one restore batch: remember raw -> token for the next
+ * provider-bound copy and audit each restored token as a `direction: restore`
+ * row. Audit failures never fail the response.
+ */
+function afterRestore(items, runtime) {
+  for (const item of items) {
+    runtime.retokenizeIndex?.remember(item.token, item.raw)
+    try {
+      recordRestore(runtime.audit, runtime.tokenService, item, {
+        sessionId: runtime.sessionId,
+        seam: "http.response",
+        rule: "restore",
+        keyId: runtime.vault?.keyId,
+      })
+    } catch {
+      log("http.response restore audit skipped")
+    }
+  }
+}
 
 function deepClone(value) {
   try {
@@ -179,7 +201,7 @@ function flushHeld(state, runtime) {
     clearStreamedFields(parsed, field.template.path)
     const result = restoreTokens(pending, runtime.vault, { jsonEscape: field.template.escape })
     state.restored += result.restored.length
-    for (const item of result.restored) runtime.retokenizeIndex?.remember(item.token, item.raw)
+    afterRestore(result.restored, runtime)
     setAtPath(parsed, field.template.path, result.text)
     output += formatEvent(field.template.eventName, parsed)
   }
@@ -217,7 +239,7 @@ function transformEvent(parsed, state, runtime, eventName, original, complete, a
           const combined = authoritative ? value : (pending ? pending.text : "") + value
           const result = restoreTokens(combined, runtime.vault, { jsonEscape: toolArgument })
           state.restored += result.restored.length
-          for (const item of result.restored) runtime.retokenizeIndex?.remember(item.token, item.raw)
+          afterRestore(result.restored, runtime)
           if (result.text !== value) changed = true
           return result.text
         }
@@ -229,13 +251,13 @@ function transformEvent(parsed, state, runtime, eventName, original, complete, a
         }), identity)
         const result = restoreTokens(ready, runtime.vault, { jsonEscape: toolArgument })
         state.restored += result.restored.length
-        for (const item of result.restored) runtime.retokenizeIndex?.remember(item.token, item.raw)
+        afterRestore(result.restored, runtime)
         if (result.text !== value) changed = true
         return result.text
       }
       const result = restoreTokens(value, runtime.vault, { jsonEscape: toolArgument })
       state.restored += result.restored.length
-      for (const item of result.restored) runtime.retokenizeIndex?.remember(item.token, item.raw)
+      afterRestore(result.restored, runtime)
       if (result.text !== value) changed = true
       return result.text
     }
@@ -450,7 +472,7 @@ function createJSONTransform(response, runtime) {
               isToolArgumentPath(path) || (key === "input" && parent?.type === "tool-call")
             const result = restoreTokens(value, runtime.vault, { jsonEscape: toolArgument })
             state.restored += result.restored.length
-            for (const item of result.restored) runtime.retokenizeIndex?.remember(item.token, item.raw)
+            afterRestore(result.restored, runtime)
             if (result.text !== value) changed = true
             return result.text
           }
@@ -522,12 +544,19 @@ export function restoreHttpResponse(event, runtime) {
       return
     }
     const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase()
+    // Restore events carry the session that produced the response. The stream
+    // transform runs after this function returns, so bind the id now instead of
+    // reading a shared runtime later (concurrent sessions).
+    const scoped =
+      event && event.sessionID !== undefined
+        ? { ...runtime, sessionId: String(event.sessionID) }
+        : runtime
     if (contentType.includes("text/event-stream")) {
-      event.response = replaceBody(response, createSSETransform(response, runtime))
+      event.response = replaceBody(response, createSSETransform(response, scoped))
       return
     }
     if (contentType.includes("json")) {
-      event.response = replaceBody(response, createJSONTransform(response, runtime))
+      event.response = replaceBody(response, createJSONTransform(response, scoped))
     }
   } catch (error) {
     log("http.response restore skipped; forwarding the original response")

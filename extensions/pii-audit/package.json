@@ -1,0 +1,27 @@
+{
+  "name": "pii-audit",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "openchamber": ">=1.22.0"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "contributes": {
+      "panel": {
+        "id": "pii-audit",
+        "name": "PII Audit Log",
+        "icon": "history",
+        "entry": "panel/index.html"
+      },
+      "page": true,
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "filesystem": [
+        "~/.local/share/pii-plugin/audit.jsonl"
+      ]
+    }
+  }
+}
