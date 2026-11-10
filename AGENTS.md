@@ -16,9 +16,9 @@ For deep work on a specific folder, also read that folder's `codemap.md`.
 Read-only dependency source repositories are available under
 `.slim/clonedeps/repos/` for inspection. Do not edit these clones.
 
-- `.slim/clonedeps/repos/openchamber__openchamber/` - `https://github.com/openchamber/openchamber.git` at `v2.6.1`; OpenChamber server/UI source for entrypoint API and small-model settings.
-- `.slim/clonedeps/repos/alvinunreal__oh-my-opencode-slim/` - `https://github.com/alvinunreal/oh-my-opencode-slim.git` at `v3.0.6`; preset schema and installer source for seed merge debugging.
-- `.slim/clonedeps/repos/anomalyco__opencode/` - `https://github.com/anomalyco/opencode.git` at `v2.2.5`; OpenCode CLI source for config layering and serve behavior.
+- `.slim/clonedeps/repos/openchamber__openchamber/` - `https://github.com/openchamber/openchamber.git` at `v2.7.0`; OpenChamber server/UI source for entrypoint API and small-model settings.
+- `.slim/clonedeps/repos/alvinunreal__oh-my-opencode-slim/` - `https://github.com/alvinunreal/oh-my-opencode-slim.git` at `v3.0.7`; preset schema and installer source for seed merge debugging.
+- `.slim/clonedeps/repos/anomalyco__opencode/` - `https://github.com/anomalyco/opencode.git` at `v2.2.7`; OpenCode CLI source for config layering and serve behavior.
 - `.slim/clonedeps/repos/data-privacy-stack__presidio/` - `https://github.com/data-privacy-stack/presidio.git` at `2.2.366`; analyzer/anonymizer source for custom EMP/SKU/EMAIL recognizers and placeholder operators.
 - `.slim/clonedeps/repos/openai__privacy-filter/` - `https://github.com/openai/privacy-filter.git` at `f7f00ca`; fallback local NER taxonomy and span decoding for free-text redaction.
 - `.slim/clonedeps/repos/speakeasy-api__restricted-sql-mcp/` - `https://github.com/speakeasy-api/restricted-sql-mcp.git` at `55fd424`; AST-based SQL policy and red-team tests for the MCP gateway complement (AGPL reference, do not copy).
