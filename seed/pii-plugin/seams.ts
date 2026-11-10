@@ -77,28 +77,47 @@ function collectStringUnits(root, useAnalyzer, units) {
 
 export function collectPrimaryUnits(event) {
   const units = []
-  const addText = (part, useAnalyzer) => {
+  /**
+   * Text units carry a treatment: "analyzer" (NER + patterns for real
+   * conversation content), "patterns" (tool-call arguments — the sidecar would
+   * mangle identifiers) or "system" (harness/preset instructions — patterns
+   * only, never NER, never the reverse-index rewrite).
+   *
+   * System text is authoring chrome, not conversation: scanning it with NER
+   * minted tech vocabulary as PERSON/LOCATION ("Markdown", "Django", date
+   * fragments like "Tue Nov") into the append-only vault on the first request
+   * of every new session, which then echoes back through restore. A name an
+   * operator typed into their own config travels to the provider with the same
+   * call either way; pattern-shaped values (emails, IPs, keys) stay covered.
+   */
+  const addText = (part, treatment) => {
     if (part && typeof part.text === "string" && part.text !== "") {
       units.push({
         get: () => part.text,
         set: (next) => {
           part.text = next
         },
-        useAnalyzer,
+        useAnalyzer: treatment !== "patterns" && treatment !== "system",
+        // "system" skips the reverse index too: restored transcript values
+        // never belong in harness-authored instructions, and rewriting vault
+        // words inside them re-fires ghost tokens without any mint row.
+        retokenize: treatment !== "system",
       })
     }
   }
   for (const part of Array.isArray(event?.system) ? event.system : []) {
-    addText(part, true)
+    addText(part, "system")
   }
   for (const message of Array.isArray(event?.messages) ? event.messages : []) {
+    const systemRole = String(message?.role ?? "").toLowerCase() === "system"
+    const textTreatment = systemRole ? "system" : "analyzer"
     const content = Array.isArray(message?.content) ? message.content : []
     for (const part of content) {
       if (!part || typeof part !== "object") continue
       if (part.type === "text" || part.type === "reasoning") {
-        addText(part, true)
+        addText(part, textTreatment)
       } else if (part.type === "compaction") {
-        addText(part, true)
+        addText(part, textTreatment)
       } else if (part.type === "tool-call") {
         // Tool arguments are model-authored and may contain paths/commands;
         // use the pattern engine only (no NER) to avoid mangling identifiers.
@@ -205,12 +224,17 @@ export async function runPrimarySeam(event, runtime) {
     // be put back to their exact tokens first, or a restored PERSON/ORG name
     // would reach the provider raw. Text units keep using the analyzer, which
     // is context-aware; the exact index is deliberately not applied there.
+    // System units skip both: no NER (their vocabulary is not personal data),
+    // no reverse index (harness text is not restored transcript content).
     const text =
-      unit.useAnalyzer === false && typeof runtime.retokenize === "function"
+      unit.useAnalyzer === false &&
+      unit.retokenize !== false &&
+      typeof runtime.retokenize === "function"
         ? runtime.retokenize(rawText)
         : rawText
-    const partHash = hashText(text)
-    const key = cacheKey(text, config.policyVersion)
+    const evaluated = unit.useAnalyzer === false && unit.retokenize === false ? `system\u0000${text}` : text
+    const partHash = hashText(evaluated)
+    const key = cacheKey(evaluated, config.policyVersion)
     const alreadySeen = skip.has(sessionId, partHash)
     let result = alreadySeen ? cache.get(key) : undefined
     const fromCache = result !== undefined

@@ -156,6 +156,26 @@ export default {
       // do not seed a code fragment or model ID back into the index.
       const seeded = seedRetokenizeIndex(retokenizeIndex, vault, nerSpanPlausible)
       if (seeded > 0) log(`restore index seeded with ${seeded} entity value(s)`)
+      // The vault file is the source of truth: when an operator (or a sibling
+      // instance) deletes or shrinks it, the stale reverse index must not keep
+      // rewriting values the file no longer holds. Reseed from the fresh view.
+      let unsubscribeVaultReload = () => {}
+      if (typeof vault.onReload === "function") {
+        unsubscribeVaultReload = vault.onReload(() => {
+          retokenizeIndex.clear()
+          const fresh = seedRetokenizeIndex(retokenizeIndex, vault, nerSpanPlausible)
+          log(`restore index reseeded with ${fresh} entity value(s) after vault change`)
+        })
+      }
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          try {
+            unsubscribeVaultReload()
+          } catch {
+            // Release of a broken subscription is best-effort.
+          }
+        }),
+      )
       const retokenize = (text) => retokenizeIndex.apply(text)
       const engineResult = yield* Effect.promise(() =>
         loadPatternEngine({

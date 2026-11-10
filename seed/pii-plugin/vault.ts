@@ -73,6 +73,7 @@ export class VaultStore {
     this.decrypted = new Map()
     this.currentId = null
     this.signature = null
+    this.reloadListeners = new Set()
     this.loadKeys(Boolean(options.rotate))
     this.loadRecords()
     this.signature = this.fileSignature()
@@ -183,6 +184,10 @@ export class VaultStore {
    * Cheap file-based backstop for sibling plugin instances: a token minted and
    * appended by another instance is only in the file, not in this map. Called
    * only after an in-memory miss so the hit path stays allocation-free.
+   *
+   * The check runs before an in-memory hit in lookup()/has() as well: an
+   * externally shrunk file (operator wipe, key reset) must not be masked by this
+   * instance's memory — ghosts the file no longer holds must stop restoring.
    */
   refreshFromDiskIfChanged() {
     const signature = this.fileSignature()
@@ -190,7 +195,43 @@ export class VaultStore {
     this.signature = signature
     this.records = new Map()
     this.loadRecords()
+    this.pruneDecrypted()
+    this.emitReload()
     return true
+  }
+
+  /**
+   * Drop cached raw values whose token the records set no longer holds, so a
+   * wiped/deleted vault file wins over this process's memory. Append-driven
+   * refreshes keep the cached values of tokens still on disk.
+   */
+  pruneDecrypted() {
+    for (const token of [...this.decrypted.keys()]) {
+      if (!this.records.has(token)) this.decrypted.delete(token)
+    }
+  }
+
+  /**
+   * Subscribe to out-of-band vault changes (external append, wipe, rotation).
+   * The restore reverse index uses this to re-seed, so a vault file that shrank
+   * stops rewriting raw values in the Provider copy. Returns an unsubscribe fn.
+   */
+  onReload(listener) {
+    if (typeof listener !== "function") return () => {}
+    this.reloadListeners.add(listener)
+    return () => {
+      this.reloadListeners.delete(listener)
+    }
+  }
+
+  emitReload() {
+    for (const listener of [...this.reloadListeners]) {
+      try {
+        listener()
+      } catch {
+        // A broken subscriber must never break vault lookups.
+      }
+    }
   }
 
   decrypt(record) {
@@ -223,6 +264,13 @@ export class VaultStore {
 
   lookup(token) {
     if (typeof token !== "string") return undefined
+    // Check the file first: an external wipe must win over this process's
+    // memory, or a deleted/shrunk vault keeps serving ghosts from cache.
+    try {
+      this.refreshFromDiskIfChanged()
+    } catch {
+      // A transformed/unreadable vault stays available from memory.
+    }
     if (this.decrypted.has(token)) return this.decrypted.get(token)
     let list = this.records.get(token)
     if (!list || list.length === 0) {
@@ -241,8 +289,11 @@ export class VaultStore {
 
   has(token) {
     if (typeof token !== "string") return false
-    if (this.records.has(token)) return true
-    this.refreshFromDiskIfChanged()
+    try {
+      this.refreshFromDiskIfChanged()
+    } catch {
+      // On a broken stat the in-memory view stays authoritative for this call.
+    }
     return this.records.has(token)
   }
 

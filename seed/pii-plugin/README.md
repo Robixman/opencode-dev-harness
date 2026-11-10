@@ -310,33 +310,51 @@ the filter. The same plausibility predicates are applied when the restore
 reverse index is seeded from the vault at boot, so already-vaulted junk spans
 stop reaching the provider copy without rewriting the append-only vault.
 
-### Residual false positives (accepted recall trade, reviewed 2026-11-08)
+### Residual false positives (accepted recall trade, reviewed 2026-11-10)
 
 Shape rules cannot stop every mislabel without a lexicon, so these live
-observations still mint and are accepted: capitalised tech words as
-`ORG`/`PERSON` (`Safari`, `Django`, `Prisma`, `Express`, `Node`, `Panel`,
-`Markdown`, `Subagents`, `Gate`, `Next`), bare surnames alone as a span value
-(`Kowalska`), a slash-joined doc fragment (`SITE/TENANT` — "/" is deliberately
-never rejected, "St. Mary's" keeps it out of the structural set), prose
-fragments ending in digits (`Exit 0`), multi-word catalog phrases (`Muse Spark
-1.3 Contributor`), a 9-digit space-grouped number as `PHONE` (`0 3752 2072`),
-and Luhn-coinciding epoch timestamps as `CREDIT_CARD` (≈10% of random 13-digit
-numbers, both sides of the check digit already span the whole numeric token).
-Reducing the capitalised-word class would need whitelisting or a stricter NER
-model; it was left open because the affected tokens are short, stable and
-restorable.
+observations still mint **from user-authored conversation text** and are
+accepted: capitalised tech words as `ORG`/`PERSON` (`Safari`, `Django`,
+`Prisma`, `Express`, `Node`, `Panel`, `Markdown`, `Subagents`, `Gate`, `Next`),
+bare surnames alone as a span value (`Kowalska`), a slash-joined doc fragment
+(`SITE/TENANT` — "/" is deliberately never rejected, "St. Mary's" keeps it out
+of the structural set), prose fragments ending in digits (`Exit 0`), multi-word
+catalog phrases (`Muse Spark 1.3 Contributor`), a 9-digit space-grouped number
+as `PHONE` (`0 3752 2072`), and Luhn-coinciding epoch timestamps as
+`CREDIT_CARD` (≈10% of random 13-digit numbers, both sides of the check digit
+already span the whole numeric token).
+
+Operator decision 2026-11-10: harness-authored instruction text
+(`event.system` and `role: "system"` messages) is **patterns-only** — no NER,
+no reverse-index rewrite. Scanning it used to mint the tech-word class above
+(`Markdown`, `Django`, date fragments like `Tue Nov`) into the append-only
+vault on the **first request of every new session** (the vault is per-value,
+while dedup caches are per-session), which then echoed back through restore
+with no mint row to explain it. Pattern-shaped values in instructions (emails,
+IPs, keys) stay tokenised; tool results keep NER (fetched content can carry
+real PII). Reducing the capitalised-word class in *conversation* would still
+need whitelisting or a stricter NER model; it stays open because the affected
+tokens are short, stable and restorable.
 
 ### Vault hygiene for operators upgrading across the gate
 
 Tokens minted before a gate tightening stay in the append-only vault and are
 restored when the model repeats the token ("restore of vaulted values is never
-gated"), so for one session after an upgrade old junk values can reappear in
-model output and in the audit panel's restore rows (the pii-audit panel also
-appends restore rows for every revealed lookup — direction `restore`, session
-`—`). New mints stop immediately; to purge the panel view rather than waiting,
-rotate the state directory (`HARNESS_DATA_DIR`) or archive + truncate
-`vault.jsonl`/`audit.jsonl` during a maintenance window — the plugin treats a
-missing or truncated vault as a fresh store.
+gated"), so old junk values keep reappearing in restore rows until the vault is
+cleared. After upgrading to the 2026-11-10 build (system text is patterns-only;
+see the decision above), purge the accumulated vocabulary-worth of junk in the
+same window: archive + truncate `vault.jsonl` (the plugin now honours the
+shrunk file on the running process, no restart needed), or rotate
+`HARNESS_DATA_DIR` for a full reset. The pii-audit panel also appends restore
+rows for every revealed lookup (direction `restore`, session `—`), so clear the
+panel feed only when its stale rows start to mislead triage.
+
+Since 2026-11-08 (late build) the wipe also takes effect on the running
+process, not only after a restart: `lookup()`/`has()` check the vault file
+signature before serving memory (so a truncated or deleted `vault.jsonl` wins
+over cached records/decrypted values), and the reload event reseeds the
+raw→token reverse index — it drops wiped values on the first vault-touched
+call, without restarting the harness.
 
 The ad-hoc set sent with every `/analyze` call is the synced engine **plus the
 embedded recognizers**: the sidecar registry cannot know entities the harness

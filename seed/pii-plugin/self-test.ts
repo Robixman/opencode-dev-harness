@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, statSync, appendFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, statSync, appendFileSync } from "node:fs"
 import http from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -578,6 +578,58 @@ async function main() {
     const sharedB = getVaultStore(dir, {})
     assert.equal(sharedA, sharedB, "getVaultStore returns the same instance for one key")
     assert.equal(getVaultStore(dir, {}), sharedA)
+  })
+
+  await check("an externally wiped vault file stops lookup and clears ghost lookups", () => {
+    // Repro of the 2026-11-08 plan-B report: vault.jsonl deleted mid-session,
+    // the process kept restoring an NER false-positive ("Markdown") because the
+    // in-memory records/decrypted maps outlived the file.
+    const dir = join(tempRoot, "vault-wipe-ghost")
+    const vault = new VaultStore(dir)
+    const raw = "Markdown"
+    const personToken = tokenService.tokenFor("PERSON", raw)
+    vault.append(personToken, raw)
+    assert.equal(vault.lookup(personToken), raw)
+
+    rmSync(join(dir, "vault.jsonl"))
+    // lookup()/has() verify the file signature before serving memory, so the
+    // wiped file wins over this process's cached state.
+    assert.equal(vault.has(personToken), false, "a wiped token must not stay known")
+    assert.equal(
+      vault.lookup(personToken),
+      undefined,
+      "a wiped value must not restore from a stale cache",
+    )
+  })
+
+  await check("the reverse index reseeds after a vault wipe via the reload event", () => {
+    const dir = join(tempRoot, "vault-wipe-index")
+    const vault = new VaultStore(dir)
+    const raw = "Markdown"
+    const personToken = tokenService.tokenFor("PERSON", raw)
+    vault.append(personToken, raw)
+
+    const index = new RetokenizeIndex()
+    seedRetokenizeIndex(index, vault)
+    assert.equal(index.apply(`keep ${raw} formatting`), `keep ${personToken} formatting`)
+
+    const reloads = []
+    const unsubscribe = vault.onReload(() => reloads.push(1))
+    rmSync(join(dir, "vault.jsonl"))
+    // Any lookup refreshes the file view first and emits the reload event.
+    assert.equal(vault.lookup(personToken), undefined)
+    assert.equal(reloads.length >= 1, true, "wipe must fire the reload event")
+    unsubscribe()
+
+    // Production wiring (index.ts): a reload clears the index, then reseeds
+    // from the fresh (now empty) vault view.
+    index.clear()
+    seedRetokenizeIndex(index, vault)
+    assert.equal(
+      index.apply(`keep ${raw} formatting`),
+      `keep ${raw} formatting`,
+      "ghost value must stop retokenizing after the wipe",
+    )
   })
 
   await check("restore turns vault tokens back, repairs duplicated labels and escapes JSON", () => {
@@ -1446,6 +1498,74 @@ async function main() {
       rawByToken.set(token, raw)
     }
     assert.equal([...rawByToken.values()].sort().join(","), "one@example.com,two@example.com")
+  })
+
+  await check("system/instruction text is patterns-only: no sidecar, no NER, no reverse index", async () => {
+    const seamRoot = join(tempRoot, "seam-system-treatment")
+    const vault = new VaultStore(join(seamRoot, "state"))
+    const auditPath = join(seamRoot, "audit.jsonl")
+    const audit = new AuditLog(auditPath, {
+      mode: "enforce",
+      policyVersion: "pii-v1:enforce",
+      tokenService,
+    })
+    const runtime = {
+      config: {
+        mode: "enforce",
+        policyVersion: "pii-v1:enforce",
+        analyzeMaxChars: 50000,
+        analyzerUrl: "http://stub.invalid",
+        timeoutMs: 50,
+        entities: ["EMAIL_ADDRESS", "PERSON", "LOCATION"],
+        degradeSecondChance: false,
+        ipAllowlist: [],
+      },
+      tokenService,
+      vault,
+      audit,
+      engine,
+      adHoc: adHocRecognizers(engine),
+      cache: new LruCache(20),
+      skip: new SessionSkip(),
+      degradedLogged: false,
+      analyzeFn: null,
+      // A seeded reverse index (ghost word class). System text must bypass it.
+      retokenize: (text) => text.split("Markdown").join("PERSON_XXXXXXXXXXXX"),
+    }
+    const analyzed = []
+    runtime.analyzeFn = async (text) => {
+      analyzed.push(text)
+      return []
+    }
+    const systemText =
+      "Reply in Markdown. Prefer Django. Today is Tue Nov 10. Ops pings ops@example.com."
+    const event = {
+      sessionID: "seam-system-treatment",
+      system: [{ type: "text", text: systemText }],
+      messages: [
+        { role: "system", content: [{ type: "text", text: "Subagents keep notes. Mail cc@example.org." }] },
+        { role: "user", content: [{ type: "text", text: "hello Markdown" }] },
+      ],
+    }
+
+    await runPrimarySeam(event, runtime)
+
+    // NER ran only for conversation text — never for instructions.
+    assert.deepEqual(analyzed, ["hello Markdown"])
+    // Instruction vocabulary is untouched: no NER mint, no reverse rewrite.
+    assert.equal(event.system[0].text.includes("Markdown"), true)
+    assert.equal(event.system[0].text.includes("Django"), true)
+    assert.equal(event.system[0].text.includes("Tue Nov"), true)
+    assert.equal(event.system[0].text.includes("PERSON_XXXXXXXXXXXX"), false, "system text must bypass the reverse index")
+    assert.equal(event.messages[0].content[0].text.includes("Subagents"), true)
+    // Pattern-shaped values inside instructions are still tokenised.
+    assert.equal(event.system[0].text.includes("ops@example.com"), false)
+    assert.match(event.system[0].text, /EMAIL_[0-9A-F]{12}/)
+    assert.equal(event.messages[0].content[0].text.includes("cc@example.org"), false)
+    // No PERSON/LOCATION rows were minted from instruction text.
+    const rows = readFileSync(auditPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+    assert.equal(rows.some((r) => r.entity_type === "PERSON" || r.entity_type === "LOCATION"), false)
+    assert.equal(rows.some((r) => r.entity_type === "EMAIL"), true)
   })
 
   await check("vault failure mid-recording leaves no cache entry and retries cleanly", async () => {
