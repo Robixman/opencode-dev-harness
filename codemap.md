@@ -24,14 +24,14 @@ Packaging and operations repository for a single-container AI coding harness. It
 2. **Start — root phase** (`docker-entrypoint.sh`): default `PUID`/`PGID`, renumber the `harness` group/user, repair `/home/harness` ownership using the `$APP_HOME/.harness-owner` marker, adopt a root-owned workspace (mount point only), then `setpriv` re-exec.
 3. **Start — user phase**: export `HOME`/XDG dirs and `OPENCHAMBER_DATA_DIR`; create config/state/cache/SSH dirs; seed missing config (`cp -a -n`); pin the small model in `opencode.json` and OpenChamber settings; write a default `.gitconfig` (`safe.directory = *`), optionally set git identity from `GIT_USER_NAME`/`GIT_USER_EMAIL`, generate an ed25519 key; launch a background GitHub auto-bind job; finally `exec openchamber serve --host $OPENCHAMBER_HOST --port $OPENCHAMBER_PORT --foreground`.
 4. **Runtime**: OpenChamber supervises `opencode serve` on `127.0.0.1:4096`; only port `3000` is published. The auto-bind job logs in to the local UI, binds every top-level workspace repository to the connected GitHub account (credential helper written per repo), and logs under `[harness][git-autobind]`.
-5. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → isolated stack `up -d` (separate project, scratch state, no published ports) → wait for `healthy` (90 × 2s) → assert tool versions and seed files → write `/home/harness/.harness-verify` → `down` + `up` → assert marker/config survived → tear the scratch stack down. `--live` runs the same gate against the primary stack (restarts it).
+5. **Verify** (`scripts/verify-stack.sh`): require `.env` → `compose config -q` → isolated stack `up -d` (separate project, scratch state, no published ports; base file is the tracked example `docker-compose.pii.yml`, overridable via `HARNESS_VERIFY_COMPOSE`) → wait for `healthy` (90 × 2s) → assert tool versions and seed files → write `/home/harness/.harness-verify` → `down` + `up` → assert marker/config survived → tear the scratch stack down. `--live` runs the same gate against the local `docker-compose.yml` working copy (restarts it).
 6. **Rebuild path**: edit pins/preset/small model in `.env` → `docker compose up -d --build`; bind-mounted state is preserved because the entrypoint only fills gaps.
 
 ## Integration
 
-- **`Dockerfile`** ↔ **`docker-compose.yml`**: every `ARG` has a matching `${VAR:-default}` build arg; the Compose `image:` tag is derived from `HARNESS_IMAGE_TAG`.
+- **`Dockerfile`** ↔ **`docker-compose.pii.yml`**: every `ARG` has a matching `${VAR:-default}` build arg; the Compose `image:` tag is derived from `HARNESS_IMAGE_TAG`.
 - **`Dockerfile`** ↔ **`seed/project-preset.json`**: the seed preset file is copied to `/opt/harness/project-preset.json` and merged only when `OMO_SLIM_PRESET` matches its `preset` key. It is image content, not project-level OpenCode config — `.opencode/` holds only dev-only skills for working on this repo.
-- **`docker-compose.yml`** ↔ **`.env`**: all host knobs (`HARNESS_PORT`, `HARNESS_DATA_DIR`, `HARNESS_WORKSPACE`, `PUID`, `PGID`, `HARNESS_IMAGE_TAG`, `HARNESS_CONTAINER_NAME`, `GIT_USER_*`, `HARNESS_SMALL_MODEL*`, `TZ`, `OPENCHAMBER_LAN_URL`) are interpolated; `.env.example` documents the schema and `.env` is gitignored.
+- **`docker-compose.pii.yml`** ↔ **`.env`**: all host knobs (`HARNESS_PORT`, `HARNESS_DATA_DIR`, `HARNESS_WORKSPACE`, `PUID`, `PGID`, `HARNESS_IMAGE_TAG`, `HARNESS_CONTAINER_NAME`, `GIT_USER_*`, `HARNESS_SMALL_MODEL*`, `TZ`, `OPENCHAMBER_LAN_URL`) are interpolated; `.env.example` documents the schema and `.env` is gitignored.
 - **`docker-entrypoint.sh`** ↔ image: consumes the baked seed at `/opt/harness/seed/opencode`, the globally installed CLIs, `HARNESS_WORKSPACE_DIR`, `HARNESS_SMALL_MODEL*`, and `PUID`/`PGID`; exposes the container as PID 1 for Docker signal semantics.
 - **`scripts/verify-stack.sh`** ↔ Compose: drives `docker compose` as its only interface, targets service `harness`, reads the healthcheck, and exits non-zero on any failed assertion (`set -eu`).
 - **Consumers**: operators/agents entering via `docker compose exec --user harness harness <cmd>`; OpenChamber UI clients on `HARNESS_PORT`; CI or humans invoking `scripts/verify-stack.sh` as the acceptance gate.
@@ -41,7 +41,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 
 | Directory | Responsibility | Link |
 |-----------|----------------|------|
-| `./` (root) | Image definition, Compose service contract, environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
+| `./` (root) | Image definition, Compose service contract (tracked example `docker-compose.pii.yml`; the general-name file is a gitignored local copy), environment schema, seed preset, Preset Switcher panel, operator documentation | this file |
 | `scripts/` | PID-1 entrypoint (privilege drop, seeding, small-model/git bootstrap, PII registration, extension install + reload watch), acceptance gate (isolated by default), production image builder, and release cutting | [View Map](scripts/codemap.md) |
 | `deploy/` | Production deployment bundle: image-only Compose file (harness + pii-analyzer), `.env` schema, and deployment guide — no build context, no repository files | [Guide](deploy/README.md) |
 | `docker/` | Presidio sidecar image definition, recognizer registry YAML (patterns + internal IDs) and NLP conf derivation (`en_core_web_lg` + `xx_ent_wiki_sm` fallback, syntactic components excluded, ORGANIZATION/MISC ignored) | no sub-map |
@@ -54,8 +54,9 @@ Packaging and operations repository for a single-container AI coding harness. It
 | File | Role |
 |---|---|
 | `VERSION` | Stack version (single source of truth; baked into the image, checked by `verify-stack.sh`). |
-| `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
-| `docker-compose.yml` | Dev stack: `harness` + `pii-analyzer` services with build contexts, live source mounts, mandatory UI password, `host.docker.internal`, healthchecks. |
+| `Dockerfile` | Builds the pinned image: Node 24 base, apt tooling, pinned mikefarah/yq binary, global npm CLIs, native-binary pruning, generated/merged seed config, entrypoint wiring. |
+| `docker-compose.pii.yml` | Tracked example of the full stack: `harness` + `pii-analyzer` services with build contexts, live source mounts, mandatory UI password, `host.docker.internal`, healthchecks; PII redaction on. This is the canonical contract the isolated verify gate builds. |
+| `docker-compose.yml` | Local working copy of the example — **gitignored**, created per developer with `cp docker-compose.pii.yml docker-compose.yml` and routinely diverged (e.g. `pii-analyzer` commented out, `HARNESS_PII_MODE=off`). `verify-stack.sh --live` targets this file; `release.sh` never touches it. |
 | `docker-compose.verify.yml` | Isolated-test overlay for `verify-stack.sh`: separate container name, no published ports (`!override`), scratch mounts. |
 | `.env.example` | Documented schema for port, bind paths, UID/GID, image tag, pins, preset, small model, git identity, optional LAN URL. |
 | `README.md` | Operator guide: quick start, first-run provider auth, persistence table, GitHub HTTPS auto-bind, operations, production deployment (two images, build, deploy bundle), security, troubleshooting. |

@@ -10,6 +10,15 @@ ARG OPENCHAMBER_VERSION=2.7.0
 ARG OMO_SLIM_VERSION=3.0.7
 ARG OMO_SLIM_PRESET=default-go
 ARG BUN_VERSION=1.4.4
+# mikefarah/yq: pinned single-binary YAML processor (jq-style syntax). The
+# Debian `yq` apt package is a different implementation (kislyuk/yq) with
+# incompatible syntax; this image ships the Go binary instead. The sha256
+# pins are the upstream release checksums for v4.54.3 (the release's
+# multi-hash `checksums` file is ambiguous to parse, so the values are pinned
+# literally and any mismatch fails the build).
+ARG YQ_VERSION=4.54.3
+ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
 # Stack version: keep the default in sync with the VERSION file. Baked into
 # the image as an OCI label and /opt/harness/VERSION.
 ARG HARNESS_VERSION=0.1.0
@@ -50,6 +59,21 @@ RUN apt-get update \
       util-linux \
       xz-utils \
  && rm -rf /var/lib/apt/lists/*
+
+# mikefarah/yq: pinned single-binary YAML processor, checksum-verified via the
+# YQ_SHA256_* build args above.
+RUN set -eu \
+ && case "$(uname -m)" in \
+      x86_64) yq_arch=amd64;  yq_sha256="$YQ_SHA256_AMD64";; \
+      aarch64) yq_arch=arm64; yq_sha256="$YQ_SHA256_ARM64";; \
+      *) echo "unsupported architecture: $(uname -m)" >&2; exit 1;; \
+    esac \
+ && curl -fsSL -o "/tmp/yq_linux_${yq_arch}" \
+      "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${yq_arch}" \
+ && echo "${yq_sha256}  /tmp/yq_linux_${yq_arch}" | sha256sum -c - \
+ && install -m 755 "/tmp/yq_linux_${yq_arch}" /usr/local/bin/yq \
+ && yq --version \
+ && rm -f "/tmp/yq_linux_${yq_arch}"
 
 # Unprivileged runtime user. UID/GID default to 1000 and can be matched to the
 # host user at runtime with PUID/PGID.
