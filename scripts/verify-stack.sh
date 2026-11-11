@@ -40,9 +40,11 @@ LIVE_NAME="${HARNESS_PROJECT_NAME:-ai-harness}"
 
 usage() {
   echo "Usage: ./scripts/verify-stack.sh [--live] [--yes]"
-  echo "  (no flags)  verify an isolated stack (default; primary harness untouched)"
+  echo "  (no flags)  verify an isolated stack built from the tracked example"
+  echo "              (docker-compose.pii.yml; primary harness untouched)"
   echo "  --live      verify the primary stack (restarts it: sessions are interrupted)"
   echo "  --yes       skip the --live confirmation prompt (for CI)"
+  echo "  override the isolated base with HARNESS_VERIFY_COMPOSE=<file>"
 }
 
 MODE="isolated"
@@ -56,14 +58,38 @@ for arg in "$@"; do
   esac
 done
 
+# Compose base per mode:
+#   isolated (default): the TRACKED example docker-compose.pii.yml — the
+#     canonical full-stack contract. The general-name docker-compose.yml is a
+#     gitignored local working copy that routinely diverges (operators disable
+#     PII there), so the gate must not depend on it.
+#   --live: the local docker-compose.yml — the stack that actually runs;
+#     verifying the example here would recreate the running container with a
+#     different service set than the operator chose.
+# HARNESS_VERIFY_COMPOSE overrides the isolated base (for future variants).
+if [ "$MODE" = "live" ]; then
+  COMPOSE_BASE="docker-compose.yml"
+else
+  COMPOSE_BASE="${HARNESS_VERIFY_COMPOSE:-docker-compose.pii.yml}"
+fi
+[ -f "$COMPOSE_BASE" ] || {
+  echo "missing compose file: $COMPOSE_BASE" >&2
+  if [ "$MODE" = "live" ]; then
+    echo "hint: create the local working copy: cp docker-compose.pii.yml docker-compose.yml" >&2
+  fi
+  exit 1
+}
+
 # Lane A owns the Presidio sidecar compose overlay; verify only consumes it.
 # The overlay is optional so this script still validates a stack that has the
-# sidecar defined directly in docker-compose.yml.
+# sidecar defined directly in the base file. The base itself never counts as
+# an overlay (docker-compose.pii.yml matches the docker-compose.pii* glob).
 PII_OVERLAY=""
 for candidate in docker-compose.pii*.yml; do
   [ -f "$candidate" ] || continue
   case "$candidate" in
     docker-compose.pii.verify.yml) continue ;;
+    "$COMPOSE_BASE") continue ;;
   esac
   PII_OVERLAY="$candidate"
   break
@@ -71,9 +97,9 @@ done
 
 if [ "$MODE" = "live" ]; then
   if [ -n "$PII_OVERLAY" ]; then
-    compose() { docker compose -f docker-compose.yml -f "$PII_OVERLAY" "$@"; }
+    compose() { docker compose -f "$COMPOSE_BASE" -f "$PII_OVERLAY" "$@"; }
   else
-    compose() { docker compose "$@"; }
+    compose() { docker compose -f "$COMPOSE_BASE" "$@"; }
   fi
   echo "WARNING: --live verifies the PRIMARY stack; running sessions will be restarted." >&2
   if [ "$YES" -eq 0 ]; then
@@ -85,17 +111,17 @@ else
   # Separate project (name + container) and scratch mounts via the overlay,
   # so this can run beside the primary harness. HARNESS_PROJECT_NAME and -p
   # carry the same value: belt and suspenders against the top-level `name:`
-  # in docker-compose.yml.
+  # in the base compose file.
   export HARNESS_PROJECT_NAME="$VERIFY_PROJECT"
   if [ -n "$PII_OVERLAY" ]; then
     compose() {
       docker compose -p "$VERIFY_PROJECT" \
-        -f docker-compose.yml -f "$PII_OVERLAY" -f docker-compose.verify.yml "$@"
+        -f "$COMPOSE_BASE" -f "$PII_OVERLAY" -f docker-compose.verify.yml "$@"
     }
   else
     compose() {
       docker compose -p "$VERIFY_PROJECT" \
-        -f docker-compose.yml -f docker-compose.verify.yml "$@"
+        -f "$COMPOSE_BASE" -f docker-compose.verify.yml "$@"
     }
   fi
 fi
@@ -258,8 +284,8 @@ STACK_VERSION="$(cat VERSION)"
 echo "stack version: $STACK_VERSION"
 grep -q "^ARG HARNESS_VERSION=${STACK_VERSION}$" Dockerfile || {
   echo "Dockerfile HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
-grep -q "HARNESS_VERSION:-\?${STACK_VERSION}" docker-compose.yml || {
-  echo "docker-compose.yml HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+grep -q "HARNESS_VERSION:-\?${STACK_VERSION}" "$COMPOSE_BASE" || {
+  echo "$COMPOSE_BASE HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
 grep -q "^HARNESS_VERSION=${STACK_VERSION}$" .env.example || {
   echo ".env.example HARNESS_VERSION drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
 echo "version pins consistent"
@@ -550,7 +576,7 @@ PII_RESTORE_SECRET_CHECK
     fi
     echo "pii-analyzer healthy at $pii_analyzer_url"
   elif [ "$pii_mode" = "enforce" ]; then
-    echo "docker-compose.yml/overlay has no pii-analyzer service; enforce mode cannot run" >&2
+    echo "$COMPOSE_BASE/overlay has no pii-analyzer service; enforce mode cannot run" >&2
     exit 1
   else
     echo "warning: no pii-analyzer service; shadow audit skipped"

@@ -1,6 +1,13 @@
 # Local secrets
 .env
 
+# Local working copy of the stack. The tracked example is
+# docker-compose.pii.yml; each developer copies it to this general name and
+# edits locally (e.g. runs with PII off). Not tracked so local divergence
+# never lands in git.
+docker-compose.yml
+docker-compose.override.yml
+
 # Persisted harness state (contains auth tokens and session data)
 data/
 

@@ -9,8 +9,9 @@
 #   --push         push the release commit and tag to origin
 #
 # VERSION is the single source of truth; this script rewrites the defaults in
-# Dockerfile, docker-compose.yml, .env.example and README.md to match, then
-# checks them the same way verify-stack.sh does before committing.
+# Dockerfile, docker-compose.pii.yml (the tracked compose example), .env.example
+# and README.md to match, then checks them the same way verify-stack.sh does
+# before committing. The gitignored local docker-compose.yml is never touched.
 #
 # NOTE: like verify-stack.sh, the verify step restarts the stack. Run it when
 # no session is in progress.
@@ -18,7 +19,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-PINNED="VERSION Dockerfile docker-compose.yml .env.example README.md"
+PINNED="VERSION Dockerfile docker-compose.pii.yml .env.example README.md"
 
 usage() {
   sed -n '2,/^$/p' "$0" | sed 's/^# \?//'
@@ -78,18 +79,18 @@ git diff --cached --quiet -- $PINNED || fail "staged changes in the pinned files
 echo "== bumping $CUR -> $NEW"
 printf '%s\n' "$NEW" > VERSION
 sed -i "s/^ARG HARNESS_VERSION=.*/ARG HARNESS_VERSION=${NEW}/" Dockerfile
-sed -i 's/\(\${HARNESS_VERSION:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
-sed -i 's/\(ai-harness:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
-sed -i 's/\(ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.yml
+sed -i 's/\(\${HARNESS_VERSION:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.pii.yml
+sed -i 's/\(ai-harness:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.pii.yml
+sed -i 's/\(ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-\)[^}]*}/\1'"$NEW"'}/' docker-compose.pii.yml
 sed -i "s/^HARNESS_VERSION=.*/HARNESS_VERSION=${NEW}/" .env.example
 sed -i "s/^HARNESS_IMAGE_TAG=.*/HARNESS_IMAGE_TAG=${NEW}/" .env.example
 sed -i 's/^Stack version: `[^`]*`/Stack version: `'"$NEW"'`/' README.md
 
 echo "== checking pins"
 grep -q "^ARG HARNESS_VERSION=${NEW}$" Dockerfile
-grep -q "HARNESS_VERSION:-\?${NEW}" docker-compose.yml
-grep -q "HARNESS_IMAGE_TAG:-${NEW}" docker-compose.yml
-grep -q "ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-${NEW}}" docker-compose.yml
+grep -q "HARNESS_VERSION:-\?${NEW}" docker-compose.pii.yml
+grep -q "HARNESS_IMAGE_TAG:-${NEW}" docker-compose.pii.yml
+grep -q "ai-harness-pii-analyzer:\${HARNESS_IMAGE_TAG:-${NEW}}" docker-compose.pii.yml
 grep -q "^HARNESS_VERSION=${NEW}$" .env.example
 grep -q "^HARNESS_IMAGE_TAG=${NEW}$" .env.example
 grep -q "^Stack version: \`${NEW}\`" README.md

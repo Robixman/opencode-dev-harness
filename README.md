@@ -53,7 +53,13 @@ For a deployment that does not need this repository (production), see
 
 ## Quick start
 
+The tracked example `docker-compose.pii.yml` is the full stack (harness +
+Presidio analyzer, PII redaction on). `docker-compose.yml` is your **local
+working copy** — gitignored, like `.env` — that you create from the example
+and edit freely:
+
 ```bash
+cp docker-compose.pii.yml docker-compose.yml
 cp .env.example .env
 # edit .env: set OPENCHAMBER_UI_PASSWORD (openssl rand -base64 24)
 mkdir -p data/home workspace
@@ -121,10 +127,14 @@ under `$TMPDIR`, no published ports — so no port conflicts and no shared
 sqlite/auth state), proves the pinned tools run, the config seeds from
 scratch, and persisted state survives recreation, then tears it down and
 deletes the scratch dir. Your running harness is never touched: safe to run
-anytime, even mid-session. If you changed tool pins, rebuild the image first
-(`docker compose build`); the check fails on a stale image. To point the
-scratch state elsewhere: `HARNESS_VERIFY_DATA_DIR`,
-`HARNESS_VERIFY_WORKSPACE` (kept after the run when customized).
+anytime, even mid-session. The isolated gate builds from the **tracked
+example** `docker-compose.pii.yml` (the canonical full-stack contract), not
+your local working copy; `--live` verifies the local `docker-compose.yml`
+instead. Both paths are PII-mode-aware. If you changed tool pins, rebuild the
+image first (`docker compose build`); the check fails on a stale image. To
+point the scratch state elsewhere: `HARNESS_VERIFY_DATA_DIR`,
+`HARNESS_VERIFY_WORKSPACE` (kept after the run when customized). To verify
+another compose variant in isolation: `HARNESS_VERIFY_COMPOSE=<file>`.
 
 To verify the **live** stack instead — proving *your* state survives
 recreation — pass `--live`. This restarts the primary container, so run it
@@ -347,6 +357,32 @@ verifies the restore chain against a deployed instance. The scripted
 stub-provider e2e is still a placeholder and the restore build has not yet had
 its own `--live` run — both are listed in `PLAN-REVIEW-pii.md`.
 
+### Running without PII redaction
+
+`docker-compose.yml` (your local, gitignored working copy) is where you turn
+the stack down. Two edits, exactly what this repository's own checkout runs:
+
+1. Comment out the whole `pii-analyzer` service block (no presidio image is
+   built or run).
+2. Set `HARNESS_PII_MODE=off` in `.env`.
+
+With `off`, the entrypoint unregisters the PII plugin before OpenCode starts,
+skips the `pii-restore`/`pii-audit` extension installs, and requires no PII key
+material or analyzer URL — the baked `pii-*` files stay in the image but are
+inert. The harness itself is identical otherwise.
+
+Switching between PII on and off is non-destructive (sessions and vault state
+live under the bind mounts), but do not run both service sets at once: the
+container names and port defaults collide.
+
+`scripts/verify-stack.sh` covers both sides: the default isolated gate
+verifies the tracked full-stack example (`docker-compose.pii.yml`, redaction
+on), while `--live` verifies your local file and is mode-aware — in `off` mode
+it asserts the plugin is absent from the config and the readiness marker says
+`off`. To re-enable redaction, restore the `pii-analyzer` block in your local
+copy, set `HARNESS_PII_MODE=enforce` plus key material in `.env`, and
+`docker compose up -d --build`.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -423,7 +459,8 @@ To cut a release:
 ```
 
 It bumps `VERSION` and every default pinned to it (`Dockerfile`,
-`docker-compose.yml`, `.env.example`, `README.md`), rebuilds the image
+`docker-compose.pii.yml`, `.env.example`, `README.md` — never your gitignored
+local `docker-compose.yml`), rebuilds the image
 (without restarting the running stack), runs the isolated
 `./scripts/verify-stack.sh`, then commits and tags `v0.0.2` (after asking,
 unless `--yes`). Flags: `--skip-verify` (pins + commit + tag only),
@@ -435,9 +472,10 @@ mid-session.
 ```
 .
 ├── Dockerfile                  # node 24 + opencode + openchamber + oh-my-opencode-slim
-├── docker-compose.yml          # dev stack: two services (harness + pii-analyzer), live source mounts
+├── docker-compose.pii.yml      # tracked example: full stack (harness + pii-analyzer)
+├── docker-compose.yml          # local working copy (gitignored; cp from the example)
 ├── docker-compose.verify.yml   # isolated acceptance-test overlay (no ports, scratch state)
-├── .env.example                # ports, paths, UID/GID, pinned versions
+├── .env.example                # ports, paths, UID/GID, pinned versions (incl. YQ_VERSION)
 ├── deploy/                     # PRODUCTION deployment: image-only compose + .env schema + guide
 ├── docker/pii-analyzer.Dockerfile  # Presidio sidecar image (pinned source + lg NER)
 ├── docker/pii-recognizers.yaml     # sidecar recognizer registry (patterns + internal IDs)
