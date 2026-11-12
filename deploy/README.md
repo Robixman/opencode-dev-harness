@@ -44,8 +44,8 @@ Tool pins are build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`,
 in the environment or in the **repo-root** `.env` (sourced by the script); note
 that `deploy/.env` is runtime-only and is *not* read for builds. Explicit
 environment variables override repo-root `.env`. `OMO_SLIM_PRESET` defaults to
-`default-go`, the production standard. Never build production images from an
-uncommitted tree — tag what you commit.
+`my-preset-glm-skills`, the production standard. Never build production images
+from an uncommitted tree — tag what you commit.
 
 ## 2. Move the images to the target host
 
@@ -75,6 +75,9 @@ cp .env.example .env
 Edit `.env` (mode 0600 — it holds secrets):
 
 - `OPENCHAMBER_UI_PASSWORD` — required, `openssl rand -base64 24`
+- `OMO_SLIM_PRESET` — optional runtime pin: when set, the entrypoint re-applies
+  this preset selection on every start (like `HARNESS_SMALL_MODEL`); leave it
+  out to let the Preset Switcher panel own the selection
 - `HARNESS_PII_TOKEN_KEY` — required in enforce mode, `openssl rand -hex 32`
 - `HARNESS_PII_RESTORE_SECRET` — required in enforce mode, `openssl rand -hex 32`.
   The plugin also materialises this value at

@@ -80,39 +80,66 @@ if [ -d "$SEED_DIR" ]; then
     || log "warning: some seed files could not be copied"
 fi
 
-# --- 3a. default-go preset backfill ---------------------------------------
+# --- 3a. seed preset backfill ----------------------------------------------
 # `cp -a -n` never overwrites, so a home seeded by an older image keeps its
-# existing oh-my-opencode-slim.json and would never gain the default-go preset
-# on upgrade without a wipe. Add only the missing preset entry: `//=` leaves an
-# existing (possibly customised) default-go untouched, and the top-level
-# .preset selection is never changed here. Fail-open: no jq, no source, or no
-# target just leaves the file as is.
+# existing oh-my-opencode-slim.json and would never gain the seed presets
+# (default-go, my-preset-glm-skills) on upgrade without a wipe. Add only the
+# missing preset entries: existing (possibly customised) entries are left
+# untouched, and the top-level .preset selection is never changed here.
+# Fail-open: no jq, no source, or no target just leaves the file as is.
 PRESET_SRC="/opt/harness/project-preset.json"
 PRESET_TARGET="$CONFIG_DIR/oh-my-opencode-slim.json"
 if [ -f "$PRESET_SRC" ] && [ -f "$PRESET_TARGET" ] \
    && command -v jq >/dev/null 2>&1; then
-  PRESET_NAME="$(jq -r '.preset // empty' "$PRESET_SRC" 2>/dev/null)"
-  if [ -n "$PRESET_NAME" ]; then
-    if jq -e --arg n "$PRESET_NAME" '(.presets // {}) | has($n)' \
-         "$PRESET_TARGET" >/dev/null 2>&1; then
-      : # already present (possibly customised): //= below leaves it untouched
-    elif jq --slurpfile p "$PRESET_SRC" \
-         '.presets[$p[0].preset] //= $p[0].presets[$p[0].preset]' \
-         "$PRESET_TARGET" >"$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" 2>/dev/null; then
+  PRESET_COUNT="$(jq -r '.presets | length' "$PRESET_SRC" 2>/dev/null || echo 0)"
+  if [ "${PRESET_COUNT}" -gt 0 ]; then
+    if jq --slurpfile p "$PRESET_SRC" '
+        reduce ($p[0].presets | keys[]) as $k (.;
+          if (.presets // {}) | has($k) then . else .presets[$k] = $p[0].presets[$k] end)
+      ' "$PRESET_TARGET" >"$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" 2>/dev/null; then
       if cmp -s "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" "$PRESET_TARGET"; then
         rm -f "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp"
       else
         mv "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp" "$PRESET_TARGET"
-        log "backfilled default-go preset"
+        log "backfilled missing seed presets"
       fi
     else
       rm -f "$CONFIG_DIR/.oh-my-opencode-slim.json.preset.tmp"
-      log "warning: could not backfill the default-go preset; leaving the config as is"
+      log "warning: could not backfill the seed presets; leaving the config as is"
     fi
   fi
-  unset PRESET_NAME
+  unset PRESET_COUNT
 fi
 unset PRESET_SRC PRESET_TARGET
+
+# --- 3a-2. OMO_SLIM_PRESET runtime pin --------------------------------------
+# OMO_SLIM_PRESET is a build arg (it selects the seed's baked preset), and when
+# also passed as a container env var it becomes a declarative runtime pin: the
+# selection is re-applied on every start, like HARNESS_SMALL_MODEL. This is
+# what makes the env var effective on homes seeded before the bake. Leave it
+# unset/empty (comment it out in .env) to let the Preset Switcher panel or
+# /preset own the selection across restarts. Fail-open: no jq, missing target,
+# or an unknown preset name just leaves the config as is.
+PIN_TARGET="$CONFIG_DIR/oh-my-opencode-slim.json"
+if [ -n "${OMO_SLIM_PRESET:-}" ] && [ -f "$PIN_TARGET" ] \
+   && command -v jq >/dev/null 2>&1; then
+  if jq -e --arg n "$OMO_SLIM_PRESET" '(.presets // {}) | has($n)' \
+       "$PIN_TARGET" >/dev/null 2>&1; then
+    if [ "$(jq -r '.preset // ""' "$PIN_TARGET")" != "$OMO_SLIM_PRESET" ]; then
+      if jq --arg n "$OMO_SLIM_PRESET" '.preset = $n' "$PIN_TARGET" \
+           >"$CONFIG_DIR/.oh-my-opencode-slim.json.pin.tmp" 2>/dev/null; then
+        mv "$CONFIG_DIR/.oh-my-opencode-slim.json.pin.tmp" "$PIN_TARGET"
+        log "pinned preset selection to $OMO_SLIM_PRESET (OMO_SLIM_PRESET)"
+      else
+        rm -f "$CONFIG_DIR/.oh-my-opencode-slim.json.pin.tmp"
+        log "warning: could not apply OMO_SLIM_PRESET=$OMO_SLIM_PRESET; selection left as is"
+      fi
+    fi
+  else
+    log "warning: OMO_SLIM_PRESET=$OMO_SLIM_PRESET is not a preset in the config; selection left as is"
+  fi
+fi
+unset PIN_TARGET
 
 # --- 3b. PII redaction: model-bound context only, raw UI ------------------
 # The plugin redacts the *copy* of the transcript that is bound for the model

@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/oh-my-opencode-slim@latest/oh-my-opencode-slim.schema.json",
-  "preset": "default-go",
+  "preset": "my-preset-glm-skills",
   "presets": {
     "default-go": {
       "orchestrator": {
@@ -51,6 +51,79 @@
         "model": "opencode-go/beam-free",
         "variant": "low",
         "skills": []
+      }
+    },
+    "my-preset-glm-skills": {
+      "orchestrator": {
+        "skills": [
+          "*"
+        ],
+        "skills_add": [],
+        "skills_remove": [],
+        "mcps": [],
+        "model": "opencode-go/glm-5.3-flash",
+        "variant": "high"
+      },
+      "oracle": {
+        "skills_add": [
+          "research",
+          "codebase-design",
+          "diagnosing-bugs",
+          "domain-modeling"
+        ],
+        "skills_remove": [],
+        "mcps": [],
+        "model": "opencode-go/glm-5.2",
+        "variant": "max"
+      },
+      "explorer": {
+        "skills": [
+          "research",
+          "codebase-design"
+        ],
+        "skills_add": [],
+        "skills_remove": [],
+        "mcps": [
+          "context7",
+          "gh_grep"
+        ],
+        "model": [
+          "opencode/deepseek-v4.1-flash-free",
+          {
+            "id": "opencode-go/deepseek-v4.1-flash",
+            "variant": "low"
+          }
+        ],
+        "variant": "low"
+      },
+      "designer": {
+        "skills": [
+          "prototype"
+        ],
+        "skills_add": [],
+        "skills_remove": [],
+        "mcps": [],
+        "model": "opencode-go/muse-spark-1.3-contributor",
+        "variant": "high"
+      },
+      "fixer": {
+        "skills": [
+          "tdd",
+          "codebase-design"
+        ],
+        "skills_add": [],
+        "skills_remove": [],
+        "mcps": [],
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high"
+      },
+      "observer": {
+        "skills": [],
+        "skills_add": [],
+        "skills_remove": [],
+        "mcps": [],
+        "model": "opencode-go/beam-free",
+        "variant": "low"
       }
     }
   }

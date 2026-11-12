@@ -25,6 +25,10 @@ services:
       GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
       HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
       HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+      # Preset pin (runtime): when set, the entrypoint re-applies this preset
+      # selection on every start; leave unset to let the Preset Switcher panel
+      # own the selection. Also a build arg selecting the seed's baked preset.
+      OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-}
       # 1 = fetch the live models.dev catalog at boot; default uses the
       # snapshot bundled with the pinned OpenCode version (fast, air-gap-safe).
       HARNESS_MODELS_FETCH: ${HARNESS_MODELS_FETCH:-}

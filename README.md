@@ -94,14 +94,14 @@ docker compose logs -f harness
    `HARNESS_WORKSPACE` in `.env`.
 
 3. **Pick models for the agents.** The image seed carries the
-   `OMO_SLIM_PRESET` preset (`openai`, `opencode-go`, or the `default-go`
-   seed preset in `seed/project-preset.json`); set `"preset"` to the one
-   you want and rebuild. This checkout no longer ships a project-level
-   preset, so local work on the harness itself uses the container default
-   (orchestrator: Muse Spark 1.3, explorer: DeepSeek V4.1 Flash free + paid
-   fallback, when `default-go` is selected). Inside a session you can
-   also switch presets with `/preset <name>`. Restart the container after
-   editing the file directly:
+   `OMO_SLIM_PRESET` preset (`openai`, `opencode-go`, or the `default-go` /
+   `my-preset-glm-skills` seed presets in `seed/project-preset.json`); set
+   `"preset"` to the one you want and rebuild. This checkout no longer ships a
+   project-level preset, so local work on the harness itself uses the container
+   default (`my-preset-glm-skills`: orchestrator GLM 5.3 Flash, explorer
+   DeepSeek V4.1 Flash free + paid fallback, oracle GLM 5.2 max). Inside a
+   session you can also switch presets with `/preset <name>`. Restart the
+   container after editing the file directly:
 
    ```bash
    docker compose restart harness
@@ -251,9 +251,12 @@ sessions.
 - **oh-my-opencode-slim config**:
   `./data/home/.config/opencode/oh-my-opencode-slim.json`. Background subagents
   and keyless websearch are enabled through container environment variables, so
-  they work without shell startup files. The `default-go` seed preset
-  (`seed/project-preset.json`) is merged into that container file at
-  build time when `OMO_SLIM_PRESET=default-go`.
+  they work without shell startup files. The seed presets `my-preset-glm-skills`
+  (default) and `default-go` (`seed/project-preset.json`) are merged into that
+  container file at build time. The skills the presets reference
+  (`research`, `codebase-design`, `diagnosing-bugs`, `domain-modeling`,
+  `prototype`, `tdd`) are preinstalled at the user level
+  (`~/.config/opencode/skills/`) from `seed/skills/`.
 - **OpenChamber data**: `./data/home/.config/openchamber`. Moving it is not
   needed; it is inside the persisted home.
 - **UI password**: change `OPENCHAMBER_UI_PASSWORD` in `.env`, then
@@ -283,10 +286,13 @@ sessions.
   the entrypoint logs only matters for `git@github.com:` remotes — HTTPS pushes
   use the helper above.
 - **Starter preset**: `OMO_SLIM_PRESET` in `.env` (`openai`, `opencode-go`,
-  or `default-go` from `seed/project-preset.json`)
-  is baked into the image seed. On an existing
-  install, switch presets from the **Preset Switcher** rail panel,
-  with `/preset`, or by editing `oh-my-opencode-slim.json`.
+  `default-go`, or `my-preset-glm-skills` from `seed/project-preset.json`)
+  is baked into the image seed, and — while set — also pinned at runtime: the
+  entrypoint re-applies the selection on every start, so an existing home
+  follows the stack default on upgrade (same philosophy as
+  `HARNESS_SMALL_MODEL`). To switch presets from the **Preset Switcher** rail
+  panel, with `/preset`, or by editing `oh-my-opencode-slim.json` and keep that
+  choice across restarts, comment `OMO_SLIM_PRESET` out of `.env` first.
 - **Small model (session titles + background tasks)**:
   `HARNESS_SMALL_MODEL` / `HARNESS_SMALL_MODEL_VARIANT` in `.env`
   (defaults: `opencode-go/muse-spark-1.3-contributor`, `low`). Baked into the
@@ -483,7 +489,8 @@ mid-session.
 ├── scripts/verify-stack.sh     # acceptance gate (isolated by default, --live for primary)
 ├── scripts/build-images.sh     # build/push both production images (versioned tags, multi-arch)
 ├── scripts/release.sh          # cut a release: bump pins, build, verify, commit, tag
-├── seed/project-preset.json    # default-go preset merged into the image seed
+├── seed/project-preset.json    # seed presets (default: my-preset-glm-skills) merged into the image seed
+├── seed/skills/                # preset skills preinstalled to the user level in the image seed
 ├── seed/pii-plugin/            # harness-pii plugin: tokenise request copy, restore output, vault, /restore
 ├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
 ├── extensions/pii-restore/     # token restore-view rail panel

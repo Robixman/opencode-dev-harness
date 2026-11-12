@@ -8,7 +8,7 @@ FROM node:24-bookworm-slim
 ARG OPENCODE_VERSION=2.2.7
 ARG OPENCHAMBER_VERSION=2.7.0
 ARG OMO_SLIM_VERSION=3.0.7
-ARG OMO_SLIM_PRESET=default-go
+ARG OMO_SLIM_PRESET=my-preset-glm-skills
 ARG BUN_VERSION=1.4.4
 # mikefarah/yq: pinned single-binary YAML processor (jq-style syntax). The
 # Debian `yq` apt package is a different implementation (kislyuk/yq) with
@@ -113,12 +113,16 @@ RUN npm install --global --no-fund --no-audit \
 # copies it into a fresh config volume and never overwrites existing files.
 # A throwaway HOME keeps the runtime home clean during the build.
 # The installer only ships its built-in presets (openai, opencode-go): a custom
-# OMO_SLIM_PRESET such as default-go is installed via the openai base, then
-# merged in from the seed preset file below. The file lives in seed/ (not
+# OMO_SLIM_PRESET such as my-preset-glm-skills is installed via the openai
+# base, then merged in from the seed preset file below — the merge copies every
+# preset the file defines (currently default-go + my-preset-glm-skills) and
+# selects the requested OMO_SLIM_PRESET, which must be defined in that file. The file lives in seed/ (not
 # .opencode/) on purpose: it is image content, not this repo's own agent
 # config. Project skills under .opencode/skills are dev-only and never baked
-# into the image.
+# into the image; the seed/skills/ presets' skill dependencies ARE image
+# content and preinstall to the user level (see below).
 COPY seed/project-preset.json /opt/harness/project-preset.json
+COPY seed/skills/ /opt/harness/seed/skills/
 RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
  && case "${OMO_SLIM_PRESET}" in \
       openai|opencode-go) INSTALL_PRESET="${OMO_SLIM_PRESET}";; \
@@ -128,10 +132,10 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
     OPENCODE_CONFIG_DIR=/opt/harness/seed/opencode \
     oh-my-opencode-slim install --no-tui --background-subagents=yes --preset="${INSTALL_PRESET}" \
  && if [ "${OMO_SLIM_PRESET}" != "${INSTALL_PRESET}" ]; then \
-      PRESET_NAME="$(jq -r .preset /opt/harness/project-preset.json)"; \
-      if [ "${PRESET_NAME}" = "${OMO_SLIM_PRESET}" ]; then \
-        jq --slurpfile p /opt/harness/project-preset.json \
-          '.presets[$p[0].preset] = $p[0].presets[$p[0].preset] | .preset = $p[0].preset' \
+      if jq -e --arg n "${OMO_SLIM_PRESET}" --slurpfile p /opt/harness/project-preset.json \
+           '($p[0].presets // {}) | has($n)' /opt/harness/project-preset.json >/dev/null 2>&1; then \
+        jq --slurpfile p /opt/harness/project-preset.json --arg sel "${OMO_SLIM_PRESET}" \
+          '.presets += $p[0].presets | .preset = $sel' \
           /opt/harness/seed/opencode/oh-my-opencode-slim.json >/tmp/seed-slim.json \
         && mv /tmp/seed-slim.json /opt/harness/seed/opencode/oh-my-opencode-slim.json; \
       else \
@@ -148,6 +152,7 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
          && mv /tmp/seed-opencode.json "$_seed_cfg"; \
        fi; \
      done; unset _seed_cfg \
+ && cp -a /opt/harness/seed/skills/. /opt/harness/seed/opencode/skills/ \
  && rm -rf /opt/harness/install-home /opt/harness/seed/opencode/*.bak /opt/harness/seed/opencode/.*write-lock \
  && chown -R harness:harness /opt/harness
 

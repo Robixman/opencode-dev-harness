@@ -314,10 +314,24 @@ compose exec -T --user harness "$SERVICE" sh -c '
   set -e
   test -f "$HOME/.config/opencode/opencode.json" -o -f "$HOME/.config/opencode/opencode.jsonc"
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
-  jq -e ".presets[\"default-go\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
+  jq -e ".presets[\"default-go\"] and .presets[\"my-preset-glm-skills\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
+  # The baked seed file is the stack default: it must select the new preset.
+  jq -e ".preset == \"my-preset-glm-skills\"" /opt/harness/project-preset.json >/dev/null
+  # Runtime pin: when OMO_SLIM_PRESET is set in the container env, the entrypoint
+  # must have applied it to the selection (OMO_SLIM_PRESET is always set in
+  # .env for the verify runs; exec inherits the container env).
+  want="$(printenv OMO_SLIM_PRESET || true)"
+  sel="$(jq -r '.preset // ""' "$HOME/.config/opencode/oh-my-opencode-slim.json")"
+  if [ -n "$want" ] && [ "$sel" != "$want" ]; then
+    echo "preset selection $sel != OMO_SLIM_PRESET=$want" >&2
+    exit 1
+  fi
+  for s in research codebase-design diagnosing-bugs domain-modeling prototype tdd; do
+    test -f "$HOME/.config/opencode/skills/$s/SKILL.md"
+  done
   test -d "$HOME/.config/openchamber"
 '
-echo "config seed present"
+echo "config seed present (presets: default-go + my-preset-glm-skills; user-level skills preinstalled)"
 
 echo "== PII redaction (mode-aware)"
 pii_mode="$(compose exec -T --user harness "$SERVICE" sh -c 'printf %s "${HARNESS_PII_MODE:-enforce}"' 2>/dev/null || true)"
@@ -645,7 +659,8 @@ compose exec -T --user harness "$SERVICE" sh -c "test -f $MARKER"
 compose exec -T --user harness "$SERVICE" sh -c '
   set -e
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
-  jq -e ".presets[\"default-go\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
+  jq -e ".presets[\"default-go\"] and .presets[\"my-preset-glm-skills\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
+  test -f "$HOME/.config/opencode/skills/tdd/SKILL.md"
   test -d "$HOME/.config/openchamber"
 '
 echo "marker survived: $MARKER"
@@ -681,12 +696,32 @@ if ! grep -q 'HARNESS_SMALL_MODEL' scripts/docker-entrypoint.sh ||
 fi
 echo "entrypoint small-model hook present"
 
-if ! grep -q 'default-go preset backfill' scripts/docker-entrypoint.sh ||
-  ! grep -q 'backfilled default-go preset' scripts/docker-entrypoint.sh; then
-  echo "entrypoint is missing the default-go preset backfill hook" >&2
+if ! grep -q 'seed preset backfill' scripts/docker-entrypoint.sh ||
+  ! grep -q 'backfilled missing seed presets' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the seed preset backfill hook" >&2
   exit 1
 fi
-echo "entrypoint default-go preset backfill hook present"
+echo "entrypoint seed preset backfill hook present"
+
+if ! grep -q 'seed/skills' Dockerfile ||
+  ! grep -q 'seed/opencode/skills' Dockerfile; then
+  echo "Dockerfile is missing the user-level skill preinstall" >&2
+  exit 1
+fi
+echo "user-level skill preinstall present in the image seed"
+
+if ! grep -q 'OMO_SLIM_PRESET runtime pin' scripts/docker-entrypoint.sh ||
+  ! grep -q 'pinned preset selection to' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the OMO_SLIM_PRESET runtime pin hook" >&2
+  exit 1
+fi
+echo "entrypoint OMO_SLIM_PRESET runtime pin hook present"
+
+if ! grep -q 'OMO_SLIM_PRESET: \${OMO_SLIM_PRESET:-}' docker-compose.pii.yml; then
+  echo "compose is missing the OMO_SLIM_PRESET runtime env passthrough" >&2
+  exit 1
+fi
+echo "compose OMO_SLIM_PRESET runtime passthrough present"
 
 if ! grep -q 'HARNESS_PII_MODE' scripts/docker-entrypoint.sh ||
   ! grep -q 'pii_register_plugin' scripts/docker-entrypoint.sh ||
