@@ -17,35 +17,76 @@
 #
 # Build args are read from the environment, or from .env in the repo root
 # (sourced below if present), exactly like Compose:
-# OPENCODE_VERSION, OPENCHAMBER_VERSION, OMO_SLIM_VERSION, OMO_SLIM_PRESET,
-# BUN_VERSION, HARNESS_SMALL_MODEL, HARNESS_SMALL_MODEL_VARIANT, PRESIDIO_REF.
+# BUILD_OPENCODE_VERSION, BUILD_OPENCHAMBER_VERSION, BUILD_OMO_SLIM_VERSION,
+# OMO_SLIM_PRESET, BUILD_BUN_VERSION, BUILD_YQ_VERSION, HARNESS_SMALL_MODEL,
+# HARNESS_SMALL_MODEL_VARIANT, BUILD_PRESIDIO_REF.
+# BUILD_* values are build-only (a change requires a rebuild); the unprefixed
+# names are also runtime env vars. An unset value falls through to the
+# Dockerfile default, so version pins live in one place only.
 
 set -eu
 cd "$(dirname "$0")/.."
 
+# Every name the script may read from .env. The pre-rename names are included
+# for one release so an existing .env keeps working (with a warning below).
+_PIN_NAMES="BUILD_OPENCODE_VERSION OPENCODE_VERSION
+BUILD_OPENCHAMBER_VERSION OPENCHAMBER_VERSION
+BUILD_OMO_SLIM_VERSION OMO_SLIM_VERSION
+OMO_SLIM_PRESET
+BUILD_BUN_VERSION BUN_VERSION
+BUILD_YQ_VERSION YQ_VERSION
+HARNESS_SMALL_MODEL HARNESS_SMALL_MODEL_VARIANT
+BUILD_PRESIDIO_REF PRESIDIO_REF
+REGISTRY"
+
 # Load repo-root .env if present so build pins can live there, like Compose.
 # Explicit environment variables still win, as they do for Compose: values
-# already set here are saved and restored after sourcing, so `${VAR:-default}`
-# below sees the caller's value rather than .env's.
+# already set here are saved and restored after sourcing, so the caller's
+# value wins over .env's.
 if [ -f .env ]; then
-  _pins="OPENCODE_VERSION OPENCHAMBER_VERSION OMO_SLIM_VERSION OMO_SLIM_PRESET
-BUN_VERSION HARNESS_SMALL_MODEL HARNESS_SMALL_MODEL_VARIANT PRESIDIO_REF REGISTRY"
-  for _v in $_pins; do
+  for _v in $_PIN_NAMES; do
     eval "_saved_${_v}=\${${_v}-}"
     eval "_had_${_v}=\${${_v}+1}"
   done
   set -a
   . ./.env
   set +a
-  for _v in $_pins; do
+  for _v in $_PIN_NAMES; do
     eval "_had=\${_had_${_v}:-}"
     if [ -n "$_had" ]; then
       eval "${_v}=\${_saved_${_v}}"
     fi
     unset "_saved_${_v}" "_had_${_v}"
   done
-  unset _pins _v _had
+  unset _v _had
 fi
+unset _PIN_NAMES
+
+# Accept the pre-rename name for one release. The new name wins when both are
+# set, and the old one produces a warning rather than silently doing nothing.
+_deprecate() {
+  # _deprecate NEW OLD
+  _new_name=$1
+  _old_name=$2
+  eval "_new_val=\${${_new_name}-}"
+  eval "_old_val=\${${_old_name}-}"
+  if [ -n "$_old_val" ]; then
+    if [ -z "$_new_val" ]; then
+      echo "build-images.sh: $_old_name is deprecated; rename it to $_new_name" >&2
+      eval "${_new_name}=\${_old_val}"
+    elif [ "$_new_val" != "$_old_val" ]; then
+      echo "build-images.sh: using $_new_name; ignoring deprecated $_old_name" >&2
+    fi
+  fi
+  unset _new_name _old_name _new_val _old_val
+}
+
+_deprecate BUILD_OPENCODE_VERSION OPENCODE_VERSION
+_deprecate BUILD_OPENCHAMBER_VERSION OPENCHAMBER_VERSION
+_deprecate BUILD_OMO_SLIM_VERSION OMO_SLIM_VERSION
+_deprecate BUILD_BUN_VERSION BUN_VERSION
+_deprecate BUILD_YQ_VERSION YQ_VERSION
+_deprecate BUILD_PRESIDIO_REF PRESIDIO_REF
 
 TAG=""
 PUSH=0
@@ -97,16 +138,25 @@ if [ -n "$PLATFORMS" ]; then
   builder="docker buildx"
 fi
 
-build_args="
---build-arg OPENCODE_VERSION=${OPENCODE_VERSION:-2.2.5}
---build-arg OPENCHAMBER_VERSION=${OPENCHAMBER_VERSION:-2.6.1}
---build-arg OMO_SLIM_VERSION=${OMO_SLIM_VERSION:-3.0.6}
---build-arg OMO_SLIM_PRESET=${OMO_SLIM_PRESET:-my-preset-glm-skills}
---build-arg BUN_VERSION=${BUN_VERSION:-1.4.4}
---build-arg HARNESS_VERSION=${TAG}
---build-arg HARNESS_SMALL_MODEL=${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
---build-arg HARNESS_SMALL_MODEL_VARIANT=${HARNESS_SMALL_MODEL_VARIANT:-low}
-"
+# Pass only the args that are actually set: the Dockerfile defaults are the
+# single source of truth, so this script cannot drift from them (the old
+# hardcoded copies were stale, and YQ_VERSION was never forwarded at all).
+build_args=""
+for _arg in BUILD_OPENCODE_VERSION BUILD_OPENCHAMBER_VERSION BUILD_OMO_SLIM_VERSION \
+            OMO_SLIM_PRESET BUILD_BUN_VERSION BUILD_YQ_VERSION \
+            HARNESS_SMALL_MODEL HARNESS_SMALL_MODEL_VARIANT; do
+  eval "_arg_val=\${${_arg}-}"
+  if [ -n "$_arg_val" ]; then
+    build_args="$build_args --build-arg ${_arg}=${_arg_val}"
+  fi
+done
+unset _arg _arg_val
+build_args="$build_args --build-arg BUILD_HARNESS_VERSION=${TAG}"
+
+analyzer_args=""
+if [ -n "${BUILD_PRESIDIO_REF:-}" ]; then
+  analyzer_args="--build-arg BUILD_PRESIDIO_REF=${BUILD_PRESIDIO_REF}"
+fi
 
 push_flag=""
 if [ "$PUSH" = "1" ]; then
@@ -130,7 +180,7 @@ $builder build $NO_CACHE $platform_flag $push_flag \
 echo "== building ${ANALYZER_REF}"
 # shellcheck disable=SC2086
 $builder build $NO_CACHE $platform_flag $push_flag \
-  --build-arg PRESIDIO_REF=${PRESIDIO_REF:-2.2.366} \
+  $analyzer_args \
   -t "$ANALYZER_REF" \
   -f docker/pii-analyzer.Dockerfile .
 

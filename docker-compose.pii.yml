@@ -14,13 +14,17 @@ services:
     build:
       context: .
       args:
-        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.3.0}
-        OPENCHAMBER_VERSION: ${OPENCHAMBER_VERSION:-2.7.1}
-        OMO_SLIM_VERSION: ${OMO_SLIM_VERSION:-3.0.7}
+        # BUILD_* = build-time only: changing one requires a rebuild. The
+        # inner ${OLD_NAME:-...} fallback keeps pre-rename .env files working
+        # for one release. OMO_SLIM_PRESET and HARNESS_SMALL_MODEL* stay
+        # unprefixed because the entrypoint reads them again at runtime.
+        BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.0}}
+        BUILD_OPENCHAMBER_VERSION: ${BUILD_OPENCHAMBER_VERSION:-${OPENCHAMBER_VERSION:-2.7.1}}
+        BUILD_OMO_SLIM_VERSION: ${BUILD_OMO_SLIM_VERSION:-${OMO_SLIM_VERSION:-3.0.7}}
         OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-my-preset-glm-skills}
-        BUN_VERSION: ${BUN_VERSION:-1.4.4}
-        YQ_VERSION: ${YQ_VERSION:-4.54.3}
-        HARNESS_VERSION: ${HARNESS_VERSION:-0.1.0}
+        BUILD_BUN_VERSION: ${BUILD_BUN_VERSION:-${BUN_VERSION:-1.4.4}}
+        BUILD_YQ_VERSION: ${BUILD_YQ_VERSION:-${YQ_VERSION:-4.54.3}}
+        BUILD_HARNESS_VERSION: ${BUILD_HARNESS_VERSION:-${HARNESS_VERSION:-0.1.0}}
         HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
         HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
     image: ai-harness:${HARNESS_IMAGE_TAG:-0.1.0}
@@ -144,8 +148,9 @@ services:
       dockerfile: docker/pii-analyzer.Dockerfile
       args:
         # Presidio analyzer release / source ref. Bump deliberately with the
-        # plugin's policy version and re-run the fixture eval.
-        PRESIDIO_REF: ${PRESIDIO_REF:-2.2.366}
+        # plugin's policy version and re-run the fixture eval. The inner
+        # fallback accepts the pre-rename PRESIDIO_REF for one release.
+        BUILD_PRESIDIO_REF: ${BUILD_PRESIDIO_REF:-${PRESIDIO_REF:-2.2.366}}
     image: ai-harness-pii-analyzer:${HARNESS_IMAGE_TAG:-0.1.0}
     container_name: ${HARNESS_PII_CONTAINER_NAME:-ai-harness-pii-analyzer}
     init: true

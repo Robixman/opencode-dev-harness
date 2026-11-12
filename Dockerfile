@@ -5,23 +5,25 @@
 
 FROM node:24-bookworm-slim
 
-ARG OPENCODE_VERSION=2.3.0
-ARG OPENCHAMBER_VERSION=2.7.1
-ARG OMO_SLIM_VERSION=3.0.7
+# BUILD_ marks an argument consumed only at build time: changing it has no
+# effect until the image is rebuilt. ARGs without the prefix
+# (OMO_SLIM_PRESET, HARNESS_SMALL_MODEL*) are also runtime env vars applied by
+# the entrypoint on every start.
+ARG BUILD_OPENCODE_VERSION=2.3.0
+ARG BUILD_OPENCHAMBER_VERSION=2.7.1
+ARG BUILD_OMO_SLIM_VERSION=3.0.7
 ARG OMO_SLIM_PRESET=my-preset-glm-skills
-ARG BUN_VERSION=1.4.4
+ARG BUILD_BUN_VERSION=1.4.4
 # mikefarah/yq: pinned single-binary YAML processor (jq-style syntax). The
 # Debian `yq` apt package is a different implementation (kislyuk/yq) with
 # incompatible syntax; this image ships the Go binary instead. The sha256
-# pins are the upstream release checksums for v4.54.3 (the release's
-# multi-hash `checksums` file is ambiguous to parse, so the values are pinned
-# literally and any mismatch fails the build).
-ARG YQ_VERSION=4.54.3
-ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
-ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+# values below are the upstream release checksums for v4.54.3 (the release's
+# multi-hash `checksums` file is ambiguous to parse, so they are hardcoded;
+# they are deliberately not build args, and any mismatch fails the build).
+ARG BUILD_YQ_VERSION=4.54.3
 # Stack version: keep the default in sync with the VERSION file. Baked into
 # the image as an OCI label and /opt/harness/VERSION.
-ARG HARNESS_VERSION=0.1.0
+ARG BUILD_HARNESS_VERSION=0.1.0
 # Default small model baked into the seed config (session titles + background
 # tasks). Without it OpenChamber tier-scans the session provider, which is
 # where `gpt-6-luna` came from. Runtime `HARNESS_SMALL_MODEL*` env vars
@@ -31,7 +33,7 @@ ARG HARNESS_SMALL_MODEL_VARIANT=low
 
 LABEL org.opencontainers.image.title="ai-harness" \
       org.opencontainers.image.description="OpenCode + OpenChamber + oh-my-opencode-slim in one container" \
-      org.opencontainers.image.version="${HARNESS_VERSION}"
+      org.opencontainers.image.version="${BUILD_HARNESS_VERSION}"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -60,16 +62,16 @@ RUN apt-get update \
       xz-utils \
  && rm -rf /var/lib/apt/lists/*
 
-# mikefarah/yq: pinned single-binary YAML processor, checksum-verified via the
-# YQ_SHA256_* build args above.
+# mikefarah/yq: pinned single-binary YAML processor, checksum-verified against
+# the hardcoded values above.
 RUN set -eu \
  && case "$(uname -m)" in \
-      x86_64) yq_arch=amd64;  yq_sha256="$YQ_SHA256_AMD64";; \
-      aarch64) yq_arch=arm64; yq_sha256="$YQ_SHA256_ARM64";; \
+      x86_64) yq_arch=amd64;  yq_sha256=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973;; \
+      aarch64) yq_arch=arm64; yq_sha256=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67;; \
       *) echo "unsupported architecture: $(uname -m)" >&2; exit 1;; \
     esac \
  && curl -fsSL -o "/tmp/yq_linux_${yq_arch}" \
-      "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${yq_arch}" \
+      "https://github.com/mikefarah/yq/releases/download/v${BUILD_YQ_VERSION}/yq_linux_${yq_arch}" \
  && echo "${yq_sha256}  /tmp/yq_linux_${yq_arch}" | sha256sum -c - \
  && install -m 755 "/tmp/yq_linux_${yq_arch}" /usr/local/bin/yq \
  && yq --version \
@@ -92,10 +94,10 @@ RUN userdel -r node >/dev/null 2>&1 || true \
 # rm -rf ignores names that no longer exist, and the build-time smoke tests
 # below fail the build if pruning ever removes a live binary.
 RUN npm install --global --no-fund --no-audit \
-      "bun@${BUN_VERSION}" \
-      "@opencode/cli@${OPENCODE_VERSION}" \
-      "@openchamber/web@${OPENCHAMBER_VERSION}" \
-      "oh-my-opencode-slim@${OMO_SLIM_VERSION}" \
+      "bun@${BUILD_BUN_VERSION}" \
+      "@opencode/cli@${BUILD_OPENCODE_VERSION}" \
+      "@openchamber/web@${BUILD_OPENCHAMBER_VERSION}" \
+      "oh-my-opencode-slim@${BUILD_OMO_SLIM_VERSION}" \
  && npm cache clean --force \
  && rm -rf /root/.npm /tmp/* /var/tmp/* \
  && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-baseline \
@@ -160,7 +162,7 @@ ENV HOME=/home/harness
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/harness-entrypoint
 RUN chmod 755 /usr/local/bin/harness-entrypoint \
- && echo "${HARNESS_VERSION}" > /opt/harness/VERSION \
+ && echo "${BUILD_HARNESS_VERSION}" > /opt/harness/VERSION \
  && chown harness:harness /opt/harness/VERSION
 
 # Preset-switcher OpenChamber extension (rail panel). Copied last so edits to

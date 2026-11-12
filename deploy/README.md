@@ -38,9 +38,11 @@ REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
   --platforms linux/amd64,linux/arm64 --push        # multi-arch + push
 ```
 
-Tool pins are build args (`OPENCODE_VERSION`, `OPENCHAMBER_VERSION`,
-`OMO_SLIM_VERSION`, `OMO_SLIM_PRESET`, `BUN_VERSION`, `HARNESS_SMALL_MODEL`,
-`HARNESS_SMALL_MODEL_VARIANT`, `PRESIDIO_REF`). For `build-images.sh`, set them
+Tool pins are build args (`BUILD_OPENCODE_VERSION`, `BUILD_OPENCHAMBER_VERSION`,
+`BUILD_OMO_SLIM_VERSION`, `BUILD_BUN_VERSION`, `BUILD_YQ_VERSION`,
+`BUILD_HARNESS_VERSION`, `BUILD_PRESIDIO_REF`); `OMO_SLIM_PRESET`,
+`HARNESS_SMALL_MODEL` and `HARNESS_SMALL_MODEL_VARIANT` stay unprefixed because
+they are also runtime settings. For `build-images.sh`, set them
 in the environment or in the **repo-root** `.env` (sourced by the script); note
 that `deploy/.env` is runtime-only and is *not* read for builds. Explicit
 environment variables override repo-root `.env`. `OMO_SLIM_PRESET` defaults to

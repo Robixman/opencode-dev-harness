@@ -10,22 +10,22 @@
 # (ghcr.io/data-privacy-stack/presidio-analyzer:2.2.366). The tag already bakes
 # spaCy `en_core_web_lg` (presidio-analyzer/conf/default.yaml), so the container
 # starts without a model download and works with no outbound network.
-ARG PRESIDIO_REF=2.2.366
-FROM ghcr.io/data-privacy-stack/presidio-analyzer:${PRESIDIO_REF}
+ARG BUILD_PRESIDIO_REF=2.2.366
+FROM ghcr.io/data-privacy-stack/presidio-analyzer:${BUILD_PRESIDIO_REF}
 
 # ---------------------------------------------------------------------------
 # Pinned-source alternative (kept as documentation, not used by default)
 #
 # Build the same analyzer from the pinned Presidio source instead of the
 # registry image. This is the path to take when reproducing the image from
-# source or applying a local patch. PRESIDIO_REF is the same 2.2.366 pin.
+# source or applying a local patch. BUILD_PRESIDIO_REF is the same 2.2.366 pin.
 #
 #   FROM python:3.12-slim AS presidio-analyzer
-#   ARG PRESIDIO_REF=2.2.366
+#   ARG BUILD_PRESIDIO_REF=2.2.366
 #   RUN apt-get update && apt-get install -y --no-install-recommends git \
 #    && rm -rf /var/lib/apt/lists/*
 #   RUN pip install --no-cache-dir \
-#         "presidio-analyzer[server] @ git+https://github.com/data-privacy-stack/presidio@${PRESIDIO_REF}#subdirectory=presidio-analyzer"
+#         "presidio-analyzer[server] @ git+https://github.com/data-privacy-stack/presidio@${BUILD_PRESIDIO_REF}#subdirectory=presidio-analyzer"
 #   RUN python -m spacy download en_core_web_lg
 #   COPY docker/pii-recognizers.yaml /app/presidio_analyzer/conf/harness_recognizers.yaml
 #   ENV NLP_CONF_FILE=/app/presidio_analyzer/conf/default.yaml \

@@ -282,13 +282,71 @@ echo "== stack version"
 test -f VERSION || { echo "missing VERSION file" >&2; exit 1; }
 STACK_VERSION="$(cat VERSION)"
 echo "stack version: $STACK_VERSION"
-grep -q "^ARG HARNESS_VERSION=${STACK_VERSION}$" Dockerfile || {
-  echo "Dockerfile HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
-grep -q "HARNESS_VERSION:-\?${STACK_VERSION}" "$COMPOSE_BASE" || {
-  echo "$COMPOSE_BASE HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
-grep -q "^HARNESS_VERSION=${STACK_VERSION}$" .env.example || {
-  echo ".env.example HARNESS_VERSION drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+grep -q "^ARG BUILD_HARNESS_VERSION=${STACK_VERSION}$" Dockerfile || {
+  echo "Dockerfile BUILD_HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
+grep -qF "BUILD_HARNESS_VERSION: \${BUILD_HARNESS_VERSION:-\${HARNESS_VERSION:-${STACK_VERSION}}}" "$COMPOSE_BASE" || {
+  echo "$COMPOSE_BASE BUILD_HARNESS_VERSION default drifted from VERSION ($STACK_VERSION)" >&2
+  if [ "$MODE" = "live" ]; then
+    echo "hint: re-copy the tracked example: cp docker-compose.pii.yml docker-compose.yml" >&2
+  fi
+  exit 1; }
+grep -q "^BUILD_HARNESS_VERSION=${STACK_VERSION}$" .env.example || {
+  echo ".env.example BUILD_HARNESS_VERSION drifted from VERSION ($STACK_VERSION)" >&2; exit 1; }
 echo "version pins consistent"
+
+echo "== build-arg naming contract"
+# BUILD_ marks a build-only value. Each one must be declared in its Dockerfile,
+# passed by the tracked compose example (and the local copy when present),
+# documented in .env.example, and carry the same default in both places. The
+# unprefixed pre-rename names stay accepted as fallbacks for one release, so
+# they are allowed inside the compose interpolation chain.
+BUILD_ONLY_ARGS="BUILD_OPENCODE_VERSION BUILD_OPENCHAMBER_VERSION BUILD_OMO_SLIM_VERSION BUILD_BUN_VERSION BUILD_YQ_VERSION BUILD_HARNESS_VERSION"
+for _arg in $BUILD_ONLY_ARGS; do
+  grep -q "^ARG ${_arg}=" Dockerfile || {
+    echo "Dockerfile is missing ${_arg}" >&2; exit 1; }
+  for _compose in docker-compose.pii.yml "$COMPOSE_BASE"; do
+    [ -f "$_compose" ] || continue
+    grep -q "^ *${_arg}:" "$_compose" || {
+      echo "$_compose does not pass ${_arg}" >&2; exit 1; }
+  done
+  grep -q "^${_arg}=" .env.example || {
+    echo ".env.example does not document ${_arg}" >&2; exit 1; }
+  _arg_default="$(sed -n "s/^ARG ${_arg}=//p" Dockerfile)"
+  for _compose in docker-compose.pii.yml "$COMPOSE_BASE"; do
+    [ -f "$_compose" ] || continue
+    _compose_default="$(sed -n "s/^ *${_arg}: \(.*\)$/\1/p" "$_compose" | tail -n 1 | sed 's/.*:-//; s/}*$//')"
+    if [ "$_compose_default" != "$_arg_default" ]; then
+      echo "$_compose default for ${_arg} (${_compose_default}) != Dockerfile (${_arg_default})" >&2
+      exit 1
+    fi
+  done
+done
+unset _arg _compose _arg_default _compose_default
+grep -q "^ARG BUILD_PRESIDIO_REF=" docker/pii-analyzer.Dockerfile || {
+  echo "pii-analyzer.Dockerfile is missing BUILD_PRESIDIO_REF" >&2; exit 1; }
+grep -q "^ *BUILD_PRESIDIO_REF:" docker-compose.pii.yml || {
+  echo "docker-compose.pii.yml does not pass BUILD_PRESIDIO_REF" >&2; exit 1; }
+grep -q "^BUILD_PRESIDIO_REF=" .env.example || {
+  echo ".env.example does not document BUILD_PRESIDIO_REF" >&2; exit 1; }
+_presidio_default="$(sed -n 's/^ARG BUILD_PRESIDIO_REF=//p' docker/pii-analyzer.Dockerfile)"
+_compose_default="$(sed -n 's/^ *BUILD_PRESIDIO_REF: \(.*\)$/\1/p' docker-compose.pii.yml | tail -n 1 | sed 's/.*:-//; s/}*$//')"
+if [ "$_compose_default" != "$_presidio_default" ]; then
+  echo "docker-compose.pii.yml default for BUILD_PRESIDIO_REF (${_compose_default}) != pii-analyzer.Dockerfile (${_presidio_default})" >&2
+  exit 1
+fi
+unset _presidio_default _compose_default
+# A BUILD_ name in a runtime environment block would mean a dual-use value was
+# split into two names. Environment entries are indented six spaces; build args
+# eight.
+if grep -qE '^ {6}BUILD_[A-Z0-9_]+:' docker-compose.pii.yml; then
+  echo "docker-compose.pii.yml: BUILD_* name in a runtime environment block" >&2
+  exit 1
+fi
+if grep -qE '^ {6}BUILD_[A-Z0-9_]+:' "$COMPOSE_BASE"; then
+  echo "$COMPOSE_BASE: BUILD_* name in a runtime environment block" >&2
+  exit 1
+fi
+echo "build-arg naming consistent"
 
 echo "== starting stack"
 compose up -d

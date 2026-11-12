@@ -419,9 +419,13 @@ REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
 ```
 
 Build args (tool pins, preset, small model) come from the environment or
-`.env`, same as Compose: `OPENCODE_VERSION`, `OPENCHAMBER_VERSION`,
-`OMO_SLIM_VERSION`, `OMO_SLIM_PRESET`, `BUN_VERSION`, `HARNESS_SMALL_MODEL`,
-`HARNESS_SMALL_MODEL_VARIANT`, `PRESIDIO_REF`.
+`.env`, same as Compose. `BUILD_` marks a build-only value — changing it does
+nothing until the image is rebuilt: `BUILD_OPENCODE_VERSION`,
+`BUILD_OPENCHAMBER_VERSION`, `BUILD_OMO_SLIM_VERSION`, `BUILD_BUN_VERSION`,
+`BUILD_YQ_VERSION`, `BUILD_HARNESS_VERSION`, `BUILD_PRESIDIO_REF`.
+`OMO_SLIM_PRESET`, `HARNESS_SMALL_MODEL` and `HARNESS_SMALL_MODEL_VARIANT` stay
+unprefixed because the entrypoint also applies them at runtime; the old
+unprefixed pin names still work as fallbacks for one release.
 
 **2. Move the images to the target host** — pull from the registry, or copy
 them offline:
@@ -481,7 +485,7 @@ mid-session.
 ├── docker-compose.pii.yml      # tracked example: full stack (harness + pii-analyzer)
 ├── docker-compose.yml          # local working copy (gitignored; cp from the example)
 ├── docker-compose.verify.yml   # isolated acceptance-test overlay (no ports, scratch state)
-├── .env.example                # ports, paths, UID/GID, pinned versions (incl. YQ_VERSION)
+├── .env.example                # ports, paths, UID/GID, pinned versions (incl. BUILD_YQ_VERSION)
 ├── deploy/                     # PRODUCTION deployment: image-only compose + .env schema + guide
 ├── docker/pii-analyzer.Dockerfile  # Presidio sidecar image (pinned source + lg NER)
 ├── docker/pii-recognizers.yaml     # sidecar recognizer registry (patterns + internal IDs)
