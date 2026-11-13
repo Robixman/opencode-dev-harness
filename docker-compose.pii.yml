@@ -14,8 +14,8 @@ services:
     build:
       context: .
       args:
-        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.2.7}
-        OPENCHAMBER_VERSION: ${OPENCHAMBER_VERSION:-2.7.0}
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.3.0}
+        OPENCHAMBER_VERSION: ${OPENCHAMBER_VERSION:-2.7.1}
         OMO_SLIM_VERSION: ${OMO_SLIM_VERSION:-3.0.7}
         OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-my-preset-glm-skills}
         BUN_VERSION: ${BUN_VERSION:-1.4.4}
