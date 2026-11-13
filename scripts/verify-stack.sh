@@ -321,7 +321,7 @@ compose exec -T --user harness "$SERVICE" sh -c '
   # must have applied it to the selection (OMO_SLIM_PRESET is always set in
   # .env for the verify runs; exec inherits the container env).
   want="$(printenv OMO_SLIM_PRESET || true)"
-  sel="$(jq -r '.preset // ""' "$HOME/.config/opencode/oh-my-opencode-slim.json")"
+  sel="$(jq -r ".preset // \"\"" "$HOME/.config/opencode/oh-my-opencode-slim.json")"
   if [ -n "$want" ] && [ "$sel" != "$want" ]; then
     echo "preset selection $sel != OMO_SLIM_PRESET=$want" >&2
     exit 1
