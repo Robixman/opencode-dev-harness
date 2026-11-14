@@ -1,5 +1,6 @@
 # Local secrets
 .env
+.env.harden
 
 # Local working copy of the stack. The tracked example is
 # docker-compose.pii.yml; each developer copies it to this general name and
@@ -10,6 +11,9 @@ docker-compose.override.yml
 
 # Persisted harness state (contains auth tokens and session data)
 data/
+
+# Default host-side sensitive dir for the hardened profile: never tracked.
+sensitive/
 
 # Local verification evidence (production screenshots/report)
 tmp2/

@@ -1,0 +1,237 @@
+# Hardened profile: a SEPARATE deployment for sessions that work ONLY on
+# sensitive data. It runs the same image recipe as the everyday stack
+# (docker-compose.pii.yml) — the profile is runtime-gated, not baked — but with
+# a managed policy, an enforce-only PII mode, a distinct state dir and a
+# read-only /sensitive mount the agent is locked out of.
+#
+# The everyday stack must stay untouched: keep using docker-compose.pii.yml (or
+# your local docker-compose.yml) for it. Each Compose project gets its own
+# default network, so an everyday stack running on the same host cannot reach
+# these services (or the analyzer sidecar) even though both publish ports on
+# the host.
+#
+# HOST PERMISSION REQUIREMENT — the sensitive source directory MUST be owned by
+# root and unreadable by the harness user, because the ro bind mount preserves
+# host ownership:
+#   sudo chown root:root <dir> && sudo chmod 700 <dir>
+# Point HARNESS_SENSITIVE_DIR at it in .env.harden. With a non-root owner the
+# container user (PUID) keeps read access and the agent lockout is meaningless.
+#
+# Deploy (the hardened stack must read ITS OWN env file, never the everyday
+# .env — compose would otherwise silently pick up everyday pins/secrets):
+#   cp .env.harden.example .env.harden   # then edit
+#   docker compose --env-file .env.harden -f docker-compose.harden.yml up -d --build
+#
+# A sql-gate service lands in this file in a later phase (P2). Do not add a stub
+# for it yet.
+#   cp .env.harden.example .env.harden   # then fill in the secrets
+#   docker compose -f docker-compose.harden.yml up -d --build
+
+name: ${HARNESS_PROJECT_NAME:-ai-harness-harden}
+
+services:
+  harness:
+    build:
+      context: .
+      args:
+        # BUILD_* = build-time only: changing one requires a rebuild. The
+        # inner ${OLD_NAME:-...} fallback keeps pre-rename .env files working
+        # for one release. OMO_SLIM_PRESET and HARNESS_SMALL_MODEL* stay
+        # unprefixed because the entrypoint reads them again at runtime.
+        BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.0}}
+        BUILD_OPENCHAMBER_VERSION: ${BUILD_OPENCHAMBER_VERSION:-${OPENCHAMBER_VERSION:-2.7.1}}
+        BUILD_OMO_SLIM_VERSION: ${BUILD_OMO_SLIM_VERSION:-${OMO_SLIM_VERSION:-3.0.7}}
+        BUILD_CHISLE_VERSION: ${BUILD_CHISLE_VERSION:-3.12.1}
+        OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-harden}
+        BUILD_BUN_VERSION: ${BUILD_BUN_VERSION:-${BUN_VERSION:-1.4.4}}
+        BUILD_YQ_VERSION: ${BUILD_YQ_VERSION:-${YQ_VERSION:-4.54.3}}
+        BUILD_HARNESS_VERSION: ${BUILD_HARNESS_VERSION:-${HARNESS_VERSION:-0.1.0}}
+        HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
+        HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+    # Same image as the everyday stack: the profile is runtime-gated.
+    image: ai-harness:${HARNESS_IMAGE_TAG:-0.1.0}
+    container_name: ${HARNESS_CONTAINER_NAME:-ai-harness-harden}
+    init: true
+    ports:
+      - "${HARNESS_PORT:-3001}:3000"
+    extra_hosts:
+      # Reach LM Studio, Ollama or other services running on the host.
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Selects the hardened boot: the entrypoint root phase writes the
+      # root-owned /etc/opencode/opencode.json managed policy ONLY when this is
+      # set. Everyday boots write nothing.
+      HARNESS_PROFILE: harden
+      # Docker exposes the UI on a network interface, so a password is required.
+      OPENCHAMBER_UI_PASSWORD: ${OPENCHAMBER_UI_PASSWORD:?Set OPENCHAMBER_UI_PASSWORD in .env.harden (copy .env.harden.example first)}
+      OPENCHAMBER_HOST: 0.0.0.0
+      OPENCHAMBER_DATA_DIR: /home/harness/.config/openchamber
+      # Deliberately no OPENCODE_CONFIG_DIR: OpenCode reads ~/.config/opencode
+      # as its global config dir; setting it would add the same directory again
+      # as an extra config layer.
+      # oh-my-opencode-slim background orchestration + keyless websearch. The
+      # managed policy denies the websearch tool itself; the provider list is
+      # still needed so config resolution matches the everyday profile.
+      OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: "true"
+      OPENCODE_ENABLE_EXA: "1"
+      # Match the host user so bind-mounted files stay editable.
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      # Optional commit identity for git inside the workspace (set in .env.harden).
+      GIT_USER_NAME: ${GIT_USER_NAME:-}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
+      # Preset pin (runtime + build arg): the hardened preset replaces the
+      # everyday seed selection, so a home shared by accident cannot fall back
+      # to a permissive preset.
+      OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-harden}
+      # Chisle session-start mode (on|off). Empty/unset = upstream default (on).
+      CHISLE_DEFAULT_MODE: ${CHISLE_DEFAULT_MODE:-}
+      # Small model for session titles + background tasks (set in .env.harden).
+      HARNESS_SMALL_MODEL: ${HARNESS_SMALL_MODEL:-opencode-go/muse-spark-1.3-contributor}
+      HARNESS_SMALL_MODEL_VARIANT: ${HARNESS_SMALL_MODEL_VARIANT:-low}
+      # 1 = let OpenCode fetch the live models.dev catalog at boot. Default
+      # (unset) uses the snapshot bundled with the pinned OpenCode version.
+      HARNESS_MODELS_FETCH: ${HARNESS_MODELS_FETCH:-}
+      # PII redaction: PINNED to enforce. There is no shadow/off escape hatch in
+      # the hardened profile; a missing/invalid value must fail closed.
+      HARNESS_PII_MODE: enforce
+      # Secret HMAC key for deterministic TYPE_<hex> tokens. MANDATORY and with
+      # no silent default: an auto-generated key would quietly orphan an existing
+      # vault. Generate with `openssl rand -hex 32`; MUST differ from the
+      # everyday profile — a shared key lets everyday tokens resolve here.
+      HARNESS_PII_TOKEN_KEY: "${HARNESS_PII_TOKEN_KEY:?Set HARNESS_PII_TOKEN_KEY in .env.harden (generate: openssl rand -hex 32). MUST differ from the everyday profile}"
+      # Secret shared with the loopback /restore endpoint and the UI panel.
+      # MANDATORY, no default; MUST differ from the everyday profile.
+      HARNESS_PII_RESTORE_SECRET: "${HARNESS_PII_RESTORE_SECRET:?Set HARNESS_PII_RESTORE_SECRET in .env.harden (generate: openssl rand -hex 32). MUST differ from the everyday profile}"
+      # Scope mixed into every token HMAC: hardened tokens must not restore in
+      # everyday mode, and everyday tokens must not restore here.
+      HARNESS_PII_SCOPE: harden
+      # Distinct vault/audit/key state dir so neither profile reads the other's.
+      HARNESS_PII_STATE_DIR: /home/harness/.local/share/pii-plugin-harden
+      HARNESS_PII_RESTORE_PORT: ${HARNESS_PII_RESTORE_PORT:-7331}
+      # Restore vault-known tokens in model output and tool inputs so the
+      # transcript stays raw and tools/subagents receive real values.
+      HARNESS_PII_RESTORE_OUTPUT: ${HARNESS_PII_RESTORE_OUTPUT:-1}
+      # PINNED: force provider transport to HTTP, so http.response can restore
+      # output. The WS transport would leak tokens in streamed text.
+      HARNESS_PII_HTTP_ONLY: 1
+      # Tool ids whose arguments keep tokens (network egress). Extend for MCP
+      # search/fetch tools; the container only receives the vars listed here.
+      HARNESS_PII_EGRESS_TOOLS: ${HARNESS_PII_EGRESS_TOOLS:-webfetch,websearch}
+      # Detection sidecar, reachable only on the Compose network.
+      HARNESS_PII_ANALYZER_URL: ${HARNESS_PII_ANALYZER_URL:-http://pii-analyzer:3000}
+      # Comma-separated analyzer entity list. Presidio names for the predefined
+      # recognizers, plus the internal IDs from docker/pii-recognizers.yaml.
+      # ORGANIZATION is deliberately absent: the sidecar keeps it in
+      # labels_to_ignore ("has many false positives"). URLs are not in this
+      # list (kept); private IPs stay raw on the allowlist, public ones
+      # tokenize.
+      HARNESS_PII_ENTITIES: ${HARNESS_PII_ENTITIES:-EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IBAN_CODE,IP_ADDRESS,PERSON,LOCATION,EMP,OP,SKU,ORDER,BIN}
+      # 1 adds a second /analyze pass ONLY for texts the primary pass scored no
+      # PERSON/LOCATION/ORG hit on (fallback language "xx" → xx_ent_wiki_sm in
+      # the sidecar); 0 keeps the single pass.
+      HARNESS_PII_MULTILINGUAL: ${HARNESS_PII_MULTILINGUAL:-1}
+      # Per-request analyzer timeout (ms). lg NER needs a generous margin.
+      HARNESS_PII_TIMEOUT_MS: ${HARNESS_PII_TIMEOUT_MS:-8000}
+      # IPs kept verbatim, not tokenized (loopback/private/local).
+      HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
+      # 0 keeps the second-chance layer strict; 1 lets a degraded pass through.
+      HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
+      TZ: ${TZ:-UTC}
+      HARNESS_WORKSPACE_DIR: /workspace
+      # Optional: address used in pairing links/QR codes when the auto-detected
+      # container address is wrong (set it in .env.harden).
+      OPENCHAMBER_LAN_URL: ${OPENCHAMBER_LAN_URL:-}
+    volumes:
+      # Everything the harness writes (config, auth, sessions, plugin cache, ssh
+      # key). Distinct default (home-h) so both profiles never share state when
+      # run from the same checkout.
+      - ${HARNESS_DATA_DIR:-./data/home-h}:/home/harness
+      # The code you work on. Point HARNESS_WORKSPACE anywhere on the host.
+      - ${HARNESS_WORKSPACE:-./workspace}:/workspace
+      # Sensitive source, read-only. The host dir MUST be root:root 0700 (see
+      # the header): the ro mount preserves host ownership, and any other owner
+      # leaves the container user able to read it.
+      - "${HARNESS_SENSITIVE_DIR:?Set HARNESS_SENSITIVE_DIR in .env.harden}:/sensitive:ro"
+      # No dev live-mounts here (no ./extensions/*, no ./seed/pii-plugin).
+      # Image-only, like deploy/: an agent-editable user config must not be able
+      # to inject plugin sources into a hardened session.
+    working_dir: /workspace
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    stop_grace_period: 20s
+    # No `networks:` key on purpose: each Compose project gets its own default
+    # network, which is the isolation this profile needs. `internal: true` would
+    # also block provider egress, so it is not an option.
+
+  # Presidio analyzer sidecar (detection only; token minting stays in the
+  # harness plugin). Internal-only: no published ports, reachable as
+  # http://pii-analyzer:3000 from the harness service on this project's default
+  # network — an everyday stack on the same host cannot reach it.
+  # The image pins the upstream analyzer release tag and bakes en_core_web_lg,
+  # so it starts without a model download and needs no outbound network.
+  pii-analyzer:
+    build:
+      context: .
+      dockerfile: docker/pii-analyzer.Dockerfile
+      args:
+        # Presidio analyzer release / source ref. Bump deliberately with the
+        # plugin's policy version and re-run the fixture eval. The inner
+        # fallback accepts the pre-rename PRESIDIO_REF for one release.
+        BUILD_PRESIDIO_REF: ${BUILD_PRESIDIO_REF:-${PRESIDIO_REF:-2.2.366}}
+    image: ai-harness-pii-analyzer:${HARNESS_IMAGE_TAG:-0.1.0}
+    container_name: ${HARNESS_PII_CONTAINER_NAME:-ai-harness-harden-pii-analyzer}
+    init: true
+    # Detection is stateless; the listener needs no writable filesystem.
+    read_only: true
+    tmpfs:
+      # gunicorn 25 writes control-server state under $HOME/.gunicorn; the
+      # container is read_only, so give just that subdirectory a tmpfs
+      # (uid 1001). Do NOT shadow all of /home/presidio: the baked spaCy
+      # models resolve through the interpreter path and must stay visible.
+      - /tmp:size=64m,mode=1777
+      - /home/presidio/.gunicorn:size=16m,mode=0750,uid=1001,gid=1001
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No `ports` on purpose: the analyzer must never be reachable from the
+    # host, only from other Compose services in this project.
+    expose:
+      - "3000"
+    environment:
+      PORT: "3000"
+      WORKERS: "1"
+      # WARNING keeps per-request metadata out of the logs. The service never
+      # logs request or entity text at any level; never enable debug logging.
+      LOG_LEVEL: ${PII_ANALYZER_LOG_LEVEL:-WARNING}
+      # The conf contract (harness_nlp.yaml + harness_recognizers.yaml +
+      # harness_analyzer.yaml, supported_languages [en, xx]) is baked into the
+      # image ENV. Do not pin ANALYZER_CONF_FILE back to default_analyzer.yaml
+      # here: AnalyzerEngine fails its language-consistency check against the
+      # registry when the analyzer stays [en] while the registry is [en, xx].
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:3000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # en_core_web_lg load is slow on a cold CPU; give it room before failing.
+      start_period: 60s
+    mem_limit: 2g
+    mem_reservation: 512m
+    pids_limit: 256
+    restart: unless-stopped
+    stop_grace_period: 10s

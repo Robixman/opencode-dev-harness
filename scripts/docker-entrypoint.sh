@@ -19,8 +19,247 @@ SEED_DIR="/opt/harness/seed/opencode"
 
 log() { printf '[harness] %s\n' "$*"; }
 
+# --- 0. hardened managed OpenCode policy ----------------------------------
+# Runs ONLY for HARNESS_PROFILE=harden (compose passes it for the hardened
+# profile). The guard is the first statement, so an everyday boot (unset,
+# empty or any other value) creates no directory and writes no file: the
+# everyday stack must never inherit the lockdown.
+#
+# /etc/opencode is OpenCode's hard-coded system config directory. It loads
+# LAST, and OpenCode splits the `policies` key out of every document into a
+# protected list that user/project config cannot lift
+# (packages/core/src/managed-policy.ts).
+#
+# Statement precedence (verified against OpenCode v2.3.0,
+# managed-policy.ts:10-39):
+#   * documents load in entries order, the managed document LAST;
+#     ManagedPolicy.statements reverses the documents, so the managed
+#     document's statements sit at the END of the list;
+#   * matching is findLast: within one document the LAST matching statement
+#     wins, and the default when nothing matches is allow.
+# Therefore every section below starts with its deny-catch-all and lists the
+# specific allows AFTER it. Never move an allow before its deny: the deny
+# would win and silently kill the allow (an allow-first plugin.use section
+# would disable the PII plugin itself and the boot would lose redaction).
+#
+# Semantics:
+#   * tool.use resources are matched as `${permission-action}:${resource}`.
+#     The read tool asserts action "read" with a location-relative path for
+#     internal targets (e.g. "src/foo.ts"); edit and write both assert action
+#     "edit". `read:*`/`edit:*` are safe only because (a) the deny-catch-all
+#     kills every other action, including `external_directory` (any path
+#     outside the session location), and (b) the hardened profile also
+#     requires /sensitive to be root:root 0700, so even a symlink-following
+#     read fails with EACCES (lexical path resolution cannot see symlinks).
+#   * `permissions` is the catalog/UX channel (Tool.snapshot hides a tool when
+#     its last matching rule is `*` + deny); the `policies` hook is the real
+#     ceiling and can only deny.
+#
+# Fail closed: a writable shadow (opencode.jsonc), a missing or unparsable
+# seed config, or a seed without a readable plugin list aborts the boot. A
+# hardened boot without the complete plugin allow-list is unacceptable.
+# Idempotent: the content is deterministic given the same image, so the file
+# is rewritten on every hardened boot.
+MANAGED_DIR="${MANAGED_DIR:-/etc/opencode}"
+MANAGED_CONFIG="$MANAGED_DIR/opencode.json"
+MANAGED_SEED_CONFIG="${MANAGED_SEED_CONFIG:-/opt/harness/seed/opencode/opencode.json}"
+MANAGED_RUNTIME_CONFIG_DIR="${MANAGED_RUNTIME_CONFIG_DIR:-$APP_HOME/.config/opencode}"
+
+# Print plugin targets for the allow-list. The first form keeps the literal
+# absolute target (plugin.use matching compares the raw config string,
+# packages/core/src/tool/plugin/module.ts:53); the second adds the realpath so
+# a symlinked or trailing-slash target still matches. Only absolute strings.
+managed_abs_plugin() {
+  _map_raw="$1"
+  case "$_map_raw" in
+    /*) ;;
+    *) _map_raw="$MANAGED_RUNTIME_CONFIG_DIR/$_map_raw" ;;
+  esac
+  printf '%s\n' "$_map_raw"
+  unset _map_raw
+  return 0
+}
+
+managed_real_plugin() {
+  _map_real="$1"
+  case "$_map_real" in
+    /*) ;;
+    *) _map_real="$MANAGED_RUNTIME_CONFIG_DIR/$_map_real" ;;
+  esac
+  if command -v realpath >/dev/null 2>&1; then
+    _map_resolved="$(realpath -m -- "$_map_real" 2>/dev/null)" || _map_resolved=""
+    [ -n "$_map_resolved" ] && _map_real="$_map_resolved"
+    unset _map_resolved
+  fi
+  printf '%s\n' "$_map_real"
+  unset _map_real
+  return 0
+}
+
+# Hardened profile: refuse the root escape hatch. Root trivially reads the
+# 0700 /sensitive tree, so PUID=0 would defeat the profile. Everyday boots keep
+# the escape hatch untouched.
+harden_guard_uid() {
+  if [ "${HARNESS_PROFILE:-}" = "harden" ] && [ "${PUID:-1000}" = "0" ]; then
+    log "hardened: PUID=0 is not allowed (root bypasses the 0700 /sensitive guard); refusing to start"
+    exit 1
+  fi
+  return 0
+}
+
+managed_policy_main() {
+  if [ "${HARNESS_PROFILE:-}" != "harden" ]; then
+    return 0
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    log "hardened: jq is unavailable; cannot install the managed policy (refusing to start)"
+    exit 1
+  fi
+  if [ -f "$MANAGED_DIR/opencode.jsonc" ]; then
+    log "hardened: $MANAGED_DIR/opencode.jsonc exists and would shadow the managed policy; remove it (refusing to start)"
+    exit 1
+  fi
+  if [ ! -f "$MANAGED_SEED_CONFIG" ]; then
+    log "hardened: seed config $MANAGED_SEED_CONFIG is missing; cannot build the plugin allow-list (refusing to start)"
+    exit 1
+  fi
+  if ! jq -e . "$MANAGED_SEED_CONFIG" >/dev/null 2>&1; then
+    log "hardened: seed config $MANAGED_SEED_CONFIG does not parse; refusing to start"
+    exit 1
+  fi
+  if ! mkdir -p "$MANAGED_DIR" 2>/dev/null || ! chmod 0755 "$MANAGED_DIR" 2>/dev/null; then
+    log "hardened: cannot prepare $MANAGED_DIR (0755); refusing to start"
+    exit 1
+  fi
+
+  # Every plugin target the baked seed registers (string or {package:...}
+  # entries), plus the PII plugin which the hardened profile always loads.
+  _mp_targets="$(jq -r '
+      [(.plugins // []), (.plugin // [])]
+      | map(if type == "array" then . else [.] end)
+      | add // []
+      | .[]
+      | if type == "string" then .
+        elif type == "object" then (.package // empty)
+        else empty end
+    ' "$MANAGED_SEED_CONFIG" 2>/dev/null)" || {
+    log "hardened: cannot read plugin targets from $MANAGED_SEED_CONFIG; refusing to start"
+    exit 1
+  }
+  if [ -z "$_mp_targets" ]; then
+    log "hardened: seed config $MANAGED_SEED_CONFIG lists no plugin targets; refusing to start"
+    exit 1
+  fi
+
+  _mp_plugins_json=""
+  _mp_match_json=""
+  _mp_raw_list="$(printf '%s\n' "$_mp_targets" "/opt/harness/pii-plugin" \
+    | while IFS= read -r _mp_target; do
+        [ -n "$_mp_target" ] || continue
+        managed_abs_plugin "$_mp_target"
+      done)" || _mp_raw_list=""
+  _mp_canon_list="$(printf '%s\n' "$_mp_raw_list" \
+    | while IFS= read -r _mp_target; do
+        [ -n "$_mp_target" ] || continue
+        managed_real_plugin "$_mp_target"
+      done \
+    | awk 'NF && !seen[$0]++')" || _mp_canon_list=""
+  # `plugins` loads the canonical targets only (no duplicate load from the
+  # literal spellings); the policy allow-list carries both spellings.
+  _mp_plugins_json="$(printf '%s\n' "$_mp_canon_list" \
+    | awk 'NF' | jq -R . | jq -s 'map(select(length > 0))' 2>/dev/null)" || _mp_plugins_json=""
+  _mp_match_json="$(printf '%s\n' "$_mp_raw_list" "$_mp_canon_list" \
+    | awk 'NF && !seen[$0]++' | jq -R . | jq -s 'map(select(length > 0))' 2>/dev/null)" || _mp_match_json=""
+  if [ -z "$_mp_plugins_json" ] || ! printf '%s' "$_mp_plugins_json" \
+       | jq -e '(type == "array") and (length > 0)' >/dev/null 2>&1 \
+     || [ -z "$_mp_match_json" ] || ! printf '%s' "$_mp_match_json" \
+       | jq -e '(type == "array") and (length > 0)' >/dev/null 2>&1; then
+    log "hardened: could not build the plugin allow-list from $MANAGED_SEED_CONFIG; refusing to start"
+    exit 1
+  fi
+
+  # Directory-discovered plugins never appear in plugins[]/plugin[]: the seed
+  # ships plugins/chisle as a directory source under the runtime config dir.
+  # Allow exactly the two discovery roots (the plugin.use catch-all stays
+  # first; every allow follows it).
+  _mp_cfg_dir="$MANAGED_RUNTIME_CONFIG_DIR"
+  if command -v realpath >/dev/null 2>&1; then
+    _mp_cfg_dir="$(realpath -m -- "$MANAGED_RUNTIME_CONFIG_DIR" 2>/dev/null)" \
+      || _mp_cfg_dir="$MANAGED_RUNTIME_CONFIG_DIR"
+  fi
+
+  # Deny-catch-alls first, specific allows last (see the precedence note above).
+  if ! jq -n --argjson plugins "$_mp_plugins_json" --argjson match "$_mp_match_json" \
+       --arg cfg "$_mp_cfg_dir" '{
+        "$schema": "https://opencode.ai/config.json",
+        plugins: $plugins,
+        policies: [
+          {"action": "tool.use", "resource": "*", "effect": "deny"},
+          {"action": "tool.use", "resource": "read:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "edit:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "question:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "todowrite:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "subagent:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "grep:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "glob:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "skill:*", "effect": "allow"},
+          {"action": "plugin.use", "resource": "*", "effect": "deny"},
+          ($match[] | {"action": "plugin.use", "resource": ., "effect": "allow"}),
+          {"action": "plugin.use", "resource": ($cfg + "/plugins/*"), "effect": "allow"},
+          {"action": "plugin.use", "resource": ($cfg + "/plugin/*"), "effect": "allow"},
+          {"action": "mcp.use", "resource": "*", "effect": "deny"},
+          {"action": "websearch.use", "resource": "*", "effect": "deny"}
+        ],
+        permissions: [
+          {"action": "*", "resource": "*", "effect": "deny"},
+          {"action": "read", "resource": "*", "effect": "allow"},
+          {"action": "edit", "resource": "*", "effect": "allow"},
+          {"action": "question", "resource": "*", "effect": "allow"},
+          {"action": "todowrite", "resource": "*", "effect": "allow"},
+          {"action": "subagent", "resource": "*", "effect": "allow"},
+          {"action": "grep", "resource": "*", "effect": "allow"},
+          {"action": "glob", "resource": "*", "effect": "allow"},
+          {"action": "skill", "resource": "*", "effect": "allow"}
+        ]
+      }' >"$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null; then
+    rm -f "$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null || true
+    log "hardened: could not render the managed policy; refusing to start"
+    unset _mp_targets _mp_plugins_json _mp_match_json _mp_raw_list _mp_canon_list _mp_cfg_dir
+    exit 1
+  fi
+  if ! mv -f "$MANAGED_DIR/.opencode.json.managed.tmp" "$MANAGED_CONFIG"; then
+    rm -f "$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null || true
+    log "hardened: could not install $MANAGED_CONFIG; refusing to start"
+    unset _mp_targets _mp_plugins_json _mp_match_json _mp_raw_list _mp_canon_list _mp_cfg_dir
+    exit 1
+  fi
+
+  chmod 0644 "$MANAGED_CONFIG" 2>/dev/null || true
+  # The root phase already runs as root; assert ownership explicitly so a
+  # world-writable or foreign-owned file can never be the loaded policy.
+  if [ "$(id -u)" = "0" ]; then
+    if ! chown root:root "$MANAGED_DIR" "$MANAGED_CONFIG" 2>/dev/null; then
+      log "hardened: cannot set root:root ownership on $MANAGED_DIR; refusing to start"
+      unset _mp_targets _mp_plugins_json _mp_match_json _mp_raw_list _mp_canon_list _mp_cfg_dir
+      exit 1
+    fi
+  fi
+  if ! jq -e . "$MANAGED_CONFIG" >/dev/null 2>&1; then
+    log "hardened: $MANAGED_CONFIG does not parse after writing; refusing to start"
+    unset _mp_targets _mp_plugins_json _mp_match_json _mp_raw_list _mp_canon_list _mp_cfg_dir
+    exit 1
+  fi
+
+  log "hardened managed policy installed at /etc/opencode/opencode.json (profile=harden)"
+  unset _mp_targets _mp_plugins_json _mp_match_json _mp_raw_list _mp_canon_list _mp_cfg_dir
+  return 0
+}
+
 # --- 1/2. ownership + privilege drop --------------------------------------
 if [ "$(id -u)" = "0" ]; then
+  harden_guard_uid
+  managed_policy_main
   if [ "$PUID" = "0" ]; then
     log "PUID=0 requested; continuing as root"
   else
@@ -159,6 +398,10 @@ unset PIN_TARGET
 #                                    1 lets a degraded second chance pass
 #   HARNESS_PII_TOKEN_KEY            HMAC key for TYPE_<12hex> tokens
 #   HARNESS_PII_RESTORE_SECRET       per-install loopback restore secret
+#   HARNESS_PII_STATE_DIR            vault/audit/key directory
+#                                    (default ~/.local/share/pii-plugin; the
+#                                    hardened profile pins a separate dir and
+#                                    the entrypoint follows it)
 # When either secret is absent it is generated once (openssl, od fallback)
 # and persisted 0600 under the bind-mounted plugin state dir for reuse on
 # later boots; explicit env always wins. A fresh token key over a non-empty
@@ -204,7 +447,19 @@ pii_nonempty() {
 }
 
 # Generated key material lives here (bind-mounted home: survives recreates).
-PII_GENERATED_DIR="$APP_HOME/.local/share/pii-plugin"
+# HARNESS_PII_STATE_DIR relocates the plugin's vault/audit/key directory (the
+# plugin reads the same env var; seed/pii-plugin/config.ts:94). Generated keys
+# and the vault-non-empty guard follow it. Unset keeps the historical default
+# exactly, and HARNESS_PII_STATE_DIR naming that default changes nothing.
+PII_DEFAULT_PII_DIR="$APP_HOME/.local/share/pii-plugin"
+PII_GENERATED_DIR="$PII_DEFAULT_PII_DIR"
+PII_COMPAT_COPY_NEEDED=0
+if [ -n "${HARNESS_PII_STATE_DIR:-}" ]; then
+  PII_GENERATED_DIR="$HARNESS_PII_STATE_DIR"
+  _pii_state_cmp="${PII_GENERATED_DIR%/}"
+  [ "$_pii_state_cmp" = "$PII_DEFAULT_PII_DIR" ] || PII_COMPAT_COPY_NEEDED=1
+  unset _pii_state_cmp
+fi
 PII_GENERATED_TOKEN_KEY_FILE="$PII_GENERATED_DIR/generated-token.key"
 PII_GENERATED_RESTORE_SECRET_FILE="$PII_GENERATED_DIR/generated-restore.secret"
 
@@ -481,6 +736,34 @@ else
     pii_log "cannot establish a restore secret; refusing to start"
     exit 1
   }
+  # Compatibility copy when the plugin state dir was relocated (hardened
+  # profile): the pii-restore guest extension reads
+  # ~/.local/share/pii-plugin/restore.secret through its sandboxed filesystem
+  # allowlist (extensions/pii-restore/service/main.js:61-68) and cannot receive
+  # an env override. Only the secret is copied (0600); vault/audit data stays in
+  # the profile state dir. The pii-audit panel reads nothing in hardened — its
+  # audit.jsonl path is stripped the same way — so that is fail-closed by
+  # design. Everyday mode (unset or default-valued state dir) writes nothing.
+  if [ "$PII_COMPAT_COPY_NEEDED" = "1" ]; then
+    if ! mkdir -p "$PII_DEFAULT_PII_DIR" 2>/dev/null; then
+      pii_log "cannot create $PII_DEFAULT_PII_DIR for the restore-secret compatibility copy; refusing to start"
+      exit 1
+    fi
+    chmod 700 "$PII_DEFAULT_PII_DIR" 2>/dev/null || true
+    # `generated-restore.secret` mirrors the derived key file name;
+    # `restore.secret` is the name the guest service actually reads.
+    for _pii_compat_name in generated-restore.secret restore.secret; do
+      PII_COMPAT_SECRET_FILE="$PII_DEFAULT_PII_DIR/$_pii_compat_name"
+      if ! (umask 077; printf '%s' "$PII_RESTORE_SECRET" >"$PII_COMPAT_SECRET_FILE") 2>/dev/null; then
+        pii_log "cannot write the restore-secret compatibility copy at $PII_COMPAT_SECRET_FILE; refusing to start"
+        exit 1
+      fi
+      chmod 600 "$PII_COMPAT_SECRET_FILE" 2>/dev/null || true
+      unset PII_COMPAT_SECRET_FILE
+    done
+    unset _pii_compat_name
+    pii_log "restore-secret compatibility copies in $PII_DEFAULT_PII_DIR (vault/audit stay in $PII_GENERATED_DIR)"
+  fi
   # Fail closed on missing key material in enforce mode: without a stable token
   # key the plugin cannot mint deterministic tokens, and without the restore
   # secret the panel cannot re-identify. Shadow still audits with absent keys.

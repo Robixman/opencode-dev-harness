@@ -123,7 +123,8 @@ RUN npm install --global --no-fund --no-audit \
 # The installer only ships its built-in presets (openai, opencode-go): a custom
 # OMO_SLIM_PRESET such as my-preset-glm-skills is installed via the openai
 # base, then merged in from the seed preset file below — the merge copies every
-# preset the file defines (currently default-go + my-preset-glm-skills) and
+# preset the file defines (currently default-go, harden and
+# my-preset-glm-skills) and
 # selects the requested OMO_SLIM_PRESET, which must be defined in that file. The file lives in seed/ (not
 # .opencode/) on purpose: it is image content, not this repo's own agent
 # config. Project skills under .opencode/skills are dev-only and never baked

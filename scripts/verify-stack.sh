@@ -18,6 +18,25 @@ cd "$(dirname "$0")/.."
 SERVICE="harness"
 MARKER="/home/harness/.harness-verify"
 VERIFY_PROJECT="harness-verify"
+# Deploy profile: empty = the everyday stack, "harden" = the hardened profile
+# (separate compose file, managed policy, /sensitive lockout). Every
+# profile-specific code path below is gated on this value, so the no-flag run
+# behaves exactly as before.
+PROFILE=""
+# Set only by --profile harden in isolated mode: the generated volume overlay
+# that re-adds the /sensitive mount after docker-compose.verify.yml replaces the
+# base volume list, and the scratch root it lives in.
+HARDEN_VERIFY_OVERLAY=""
+HARDEN_SCRATCH=""
+# 1 only when the scratch sensitive dir could be made root-owned 0700 (the
+# probes that depend on that require root or passwordless sudo).
+SENSITIVE_PERMS_OK=0
+# Hardened run whose core lockout stayed unproven: the summary still prints, the
+# exit status must not be 0.
+HARDEN_CONDITIONAL=0
+# --env-file for every compose call in hardened mode (see below). Empty = compose
+# reads ./.env as usual.
+HARDEN_ENV_FILE=""
 # Scratch state defaults to a fresh mktemp dir under $TMPDIR (/tmp), so a run
 # never depends on ./data ownership and concurrent runs cannot collide.
 # HARNESS_VERIFY_DATA_DIR / HARNESS_VERIFY_WORKSPACE override it (kept after
@@ -39,36 +58,79 @@ VERIFY_WORKSPACE="${HARNESS_VERIFY_WORKSPACE:-./data/verify/workspace}"
 LIVE_NAME="${HARNESS_PROJECT_NAME:-ai-harness}"
 
 usage() {
-  echo "Usage: ./scripts/verify-stack.sh [--live] [--yes]"
+  echo "Usage: ./scripts/verify-stack.sh [--live] [--yes] [--profile harden]"
   echo "  (no flags)  verify an isolated stack built from the tracked example"
   echo "              (docker-compose.pii.yml; primary harness untouched)"
   echo "  --live      verify the primary stack (restarts it: sessions are interrupted)"
   echo "  --yes       skip the --live confirmation prompt (for CI)"
+  echo "  --profile harden"
+  echo "              verify the hardened profile (docker-compose.harden.yml,"
+  echo "              managed policy, /sensitive lockout); isolated only"
+  echo "              deploy it with:"
+  echo "                docker compose --env-file .env.harden -f docker-compose.harden.yml up -d --build"
+  echo "              (compose reads ./.env otherwise; this gate passes --env-file .env.harden"
+  echo "              when that file exists. Full verification needs root or passwordless"
+  echo "              sudo for the sensitive-dir ownership probe; without it the run"
+  echo "              reports CONDITIONAL and exits 1.)"
   echo "  override the isolated base with HARNESS_VERIFY_COMPOSE=<file>"
 }
 
 MODE="isolated"
 YES=0
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     -h|--help) usage; exit 0;;
-    --live) MODE="live";;
-    --yes) YES=1;;
-    *) echo "unknown argument: $arg" >&2; usage >&2; exit 1;;
+    --live) MODE="live"; shift;;
+    --yes) YES=1; shift;;
+    --profile)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --profile" >&2; usage >&2; exit 1
+      fi
+      PROFILE="$2"; shift 2;;
+    --profile=*) PROFILE="${1#--profile=}"; shift;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 1;;
   esac
 done
+case "$PROFILE" in
+  "") ;;
+  harden) ;;
+  *) echo "unknown profile: $PROFILE" >&2; usage >&2; exit 1;;
+esac
+# Hardened live verification is a later phase: the live path starts the primary
+# contract (docker-compose.yml + the PII overlay) and has no managed policy, so
+# the hardened assertions would test the wrong stack. Refuse instead.
+if [ "$MODE" = "live" ] && [ "$PROFILE" = "harden" ]; then
+  echo "--live cannot be combined with --profile harden: the hardened profile has" >&2
+  echo "no live stack yet (docker-compose.harden.yml is verified isolated only)." >&2
+  exit 1
+fi
+
+# Compose reads ./.env from the project directory unless --env-file is given, so
+# on a dual-profile checkout the EVERYDAY preset pin, token key, restore secret
+# and UI password would flow into the hardened interpolation and every `:?`
+# guard would pass with the wrong values. Pass the hardened env file whenever it
+# exists; when it does not, the hardened section still asserts the in-container
+# values (OMO_SLIM_PRESET=harden, a token key that differs from .env's) so a
+# leaked .env cannot pass unnoticed.
+if [ "$PROFILE" = "harden" ] && [ -f .env.harden ]; then
+  HARDEN_ENV_FILE=".env.harden"
+fi
 
 # Compose base per mode:
 #   isolated (default): the TRACKED example docker-compose.pii.yml — the
 #     canonical full-stack contract. The general-name docker-compose.yml is a
 #     gitignored local working copy that routinely diverges (operators disable
 #     PII there), so the gate must not depend on it.
+#   isolated + --profile harden: docker-compose.harden.yml, the hardened
+#     deployment contract (same image recipe, managed policy, /sensitive mount).
 #   --live: the local docker-compose.yml — the stack that actually runs;
 #     verifying the example here would recreate the running container with a
 #     different service set than the operator chose.
 # HARNESS_VERIFY_COMPOSE overrides the isolated base (for future variants).
 if [ "$MODE" = "live" ]; then
   COMPOSE_BASE="docker-compose.yml"
+elif [ "$PROFILE" = "harden" ]; then
+  COMPOSE_BASE="${HARNESS_VERIFY_COMPOSE:-docker-compose.harden.yml}"
 else
   COMPOSE_BASE="${HARNESS_VERIFY_COMPOSE:-docker-compose.pii.yml}"
 fi
@@ -84,23 +146,41 @@ fi
 # The overlay is optional so this script still validates a stack that has the
 # sidecar defined directly in the base file. The base itself never counts as
 # an overlay (docker-compose.pii.yml matches the docker-compose.pii* glob).
+# docker-compose.harden.yml is the hardened BASE, never an overlay: layering it
+# onto the everyday contract would be the leak this profile exists to prevent.
 PII_OVERLAY=""
 for candidate in docker-compose.pii*.yml; do
   [ -f "$candidate" ] || continue
   case "$candidate" in
     docker-compose.pii.verify.yml) continue ;;
+    docker-compose.harden.yml) continue ;;
     "$COMPOSE_BASE") continue ;;
   esac
+  # The hardened profile is verified as authored: docker-compose.harden.yml is a
+  # standalone contract, and layering the everyday example onto it would restore
+  # that file's `${VAR:-default}` environment entries, silently replacing the
+  # hardened pins (OMO_SLIM_PRESET, HARNESS_PII_MODE, HARNESS_PII_HTTP_ONLY).
+  if [ "$PROFILE" = "harden" ] && [ "$candidate" = "docker-compose.pii.yml" ]; then
+    continue
+  fi
   PII_OVERLAY="$candidate"
   break
 done
 
 if [ "$MODE" = "live" ]; then
-  if [ -n "$PII_OVERLAY" ]; then
-    compose() { docker compose -f "$COMPOSE_BASE" -f "$PII_OVERLAY" "$@"; }
-  else
-    compose() { docker compose -f "$COMPOSE_BASE" "$@"; }
-  fi
+  # Same $@ construction as the isolated branch, so a future hardened live mode
+  # inherits the --env-file switch without a second code path.
+  compose() {
+    if [ -n "$PII_OVERLAY" ]; then
+      set -- -f "$COMPOSE_BASE" -f "$PII_OVERLAY" "$@"
+    else
+      set -- -f "$COMPOSE_BASE" "$@"
+    fi
+    if [ -n "$HARDEN_ENV_FILE" ]; then
+      set -- --env-file "$HARDEN_ENV_FILE" "$@"
+    fi
+    docker compose "$@"
+  }
   echo "WARNING: --live verifies the PRIMARY stack; running sessions will be restarted." >&2
   if [ "$YES" -eq 0 ]; then
     printf 'Verify the live stack? [y/N] '
@@ -113,24 +193,119 @@ else
   # carry the same value: belt and suspenders against the top-level `name:`
   # in the base compose file.
   export HARNESS_PROJECT_NAME="$VERIFY_PROJECT"
-  if [ -n "$PII_OVERLAY" ]; then
-    compose() {
-      docker compose -p "$VERIFY_PROJECT" \
-        -f "$COMPOSE_BASE" -f "$PII_OVERLAY" -f docker-compose.verify.yml "$@"
-    }
-  else
-    compose() {
-      docker compose -p "$VERIFY_PROJECT" \
-        -f "$COMPOSE_BASE" -f docker-compose.verify.yml "$@"
-    }
-  fi
+  # Build the file list in $@ (a function's own positional params) so the
+  # hardened volume overlay, when set, comes after docker-compose.verify.yml and
+  # wins the merge for its volume target. The files always precede the caller's
+  # subcommand (compose requires -f before it).
+  compose() {
+    if [ -n "$HARDEN_VERIFY_OVERLAY" ] && [ -n "$PII_OVERLAY" ]; then
+      set -- -f "$COMPOSE_BASE" -f "$PII_OVERLAY" -f docker-compose.verify.yml \
+        -f "$HARDEN_VERIFY_OVERLAY" "$@"
+    elif [ -n "$HARDEN_VERIFY_OVERLAY" ]; then
+      set -- -f "$COMPOSE_BASE" -f docker-compose.verify.yml \
+        -f "$HARDEN_VERIFY_OVERLAY" "$@"
+    elif [ -n "$PII_OVERLAY" ]; then
+      set -- -f "$COMPOSE_BASE" -f "$PII_OVERLAY" -f docker-compose.verify.yml "$@"
+    else
+      set -- -f "$COMPOSE_BASE" -f docker-compose.verify.yml "$@"
+    fi
+    if [ -n "$HARDEN_ENV_FILE" ]; then
+      set -- --env-file "$HARDEN_ENV_FILE" "$@"
+    fi
+    docker compose -p "$VERIFY_PROJECT" "$@"
+  }
 fi
 
 down_isolated() {
   compose down >/dev/null 2>&1 || true
 }
 
-if [ ! -f .env ]; then
+# --- hardened profile prerequisites -----------------------------------------
+# The hardened base file marks four values mandatory for interpolation
+# (OPENCHAMBER_UI_PASSWORD, HARNESS_PII_TOKEN_KEY, HARNESS_PII_RESTORE_SECRET,
+# HARNESS_SENSITIVE_DIR), so they must exist before `compose config -q` below —
+# earlier than the everyday ephemeral-secret block, which runs after it. All of
+# them are PROCESS ENV only, for the isolated run: the isolated stack mounts a
+# scratch home that is deleted on a passing run, so nothing is ever written to
+# .env. The hardened env file (.env.harden) is read by compose when it exists
+# (see HARDEN_ENV_FILE above); if it does not, the hardened section asserts the
+# in-container values so an everyday .env cannot pass silently. An
+# operator-provided value always wins.
+#
+# The isolated overlay (docker-compose.verify.yml) replaces the base volume list
+# with `!override`, which would drop the hardened /sensitive mount. The script
+# therefore writes one generated overlay inside the scratch root that re-adds it
+# as the last -f. It is scratch content, not a tracked compose file.
+if [ "$PROFILE" = "harden" ] && [ "$MODE" = "isolated" ]; then
+  HARDEN_SCRATCH="$(dirname "$VERIFY_HOME")"
+  mkdir -p "$HARDEN_SCRATCH" 2>/dev/null || {
+    echo "cannot create scratch root: $HARDEN_SCRATCH" >&2
+    echo "hint: point the scratch elsewhere: HARNESS_VERIFY_DATA_DIR=/tmp/vhome HARNESS_VERIFY_WORKSPACE=/tmp/vws $0 --profile harden" >&2
+    exit 1
+  }
+
+  # Sensitive source for the isolated run. The hardened contract requires a
+  # root:root 0700 directory; a plain user-owned dir cannot demonstrate the
+  # lockout, so the run is not allowed to end green without it: root first (no
+  # sudo needed), then passwordless sudo, and otherwise the hardened section
+  # reports CONDITIONAL and the script exits 1 (CI must not see a pass).
+  HARNESS_SENSITIVE_DIR="$(mktemp -d "$HARDEN_SCRATCH/sensitive.XXXXXX")" || {
+    echo "cannot create the scratch sensitive dir under $HARDEN_SCRATCH" >&2
+    exit 1
+  }
+  export HARNESS_SENSITIVE_DIR
+  if [ "$(id -u)" = "0" ]; then
+    if chown root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       chmod 700 "$HARNESS_SENSITIVE_DIR" 2>/dev/null; then
+      SENSITIVE_PERMS_OK=1
+    fi
+  elif sudo -n chown root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       sudo -n chmod 700 "$HARNESS_SENSITIVE_DIR" 2>/dev/null; then
+    SENSITIVE_PERMS_OK=1
+  fi
+  if [ "$SENSITIVE_PERMS_OK" != "1" ]; then
+    echo "warning: cannot make the scratch sensitive dir root-owned 0700 (need root or passwordless sudo); the run will report CONDITIONAL and exit 1" >&2
+  fi
+
+  if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
+    OPENCHAMBER_UI_PASSWORD="verify-only-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+    export OPENCHAMBER_UI_PASSWORD
+    echo "harden: minted an ephemeral OPENCHAMBER_UI_PASSWORD for the isolated stack (not stored)"
+  fi
+  if [ -z "${HARNESS_PII_TOKEN_KEY:-}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      HARNESS_PII_TOKEN_KEY="$(openssl rand -hex 32)"
+    else
+      HARNESS_PII_TOKEN_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    export HARNESS_PII_TOKEN_KEY
+    echo "harden: minted an ephemeral HARNESS_PII_TOKEN_KEY for the isolated stack (not stored)"
+  fi
+  if [ -z "${HARNESS_PII_RESTORE_SECRET:-}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      HARNESS_PII_RESTORE_SECRET="$(openssl rand -hex 32)"
+    else
+      HARNESS_PII_RESTORE_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    export HARNESS_PII_RESTORE_SECRET
+    echo "harden: minted an ephemeral HARNESS_PII_RESTORE_SECRET for the isolated stack (not stored)"
+  fi
+
+  HARDEN_VERIFY_OVERLAY="$HARDEN_SCRATCH/verify-harden.volumes.yml"
+  cat >"$HARDEN_VERIFY_OVERLAY" <<'HARDEN_VERIFY_OVERLAY_EOF'
+# Generated by scripts/verify-stack.sh --profile harden (scratch, not tracked).
+# Same target as the hardened contract's read-only sensitive source, so the
+# compose merge keeps the mount that the isolation overlay replaced.
+services:
+  harness:
+    volumes:
+      - ${HARNESS_SENSITIVE_DIR:?set HARNESS_SENSITIVE_DIR}:/sensitive:ro
+HARDEN_VERIFY_OVERLAY_EOF
+fi
+
+# The hardened example is .env.harden.example and the isolated run takes every
+# mandatory value from the process env (above), so .env is not required there.
+if [ ! -f .env ] && [ "$PROFILE" != "harden" ]; then
   echo "missing .env; run: cp .env.example .env and set OPENCHAMBER_UI_PASSWORD" >&2
   exit 1
 fi
@@ -396,7 +571,7 @@ compose exec -T --user harness "$SERVICE" sh -c '
   test -f "$HOME/.config/opencode/skills/chisle/SKILL.md"
   test -d "$HOME/.config/openchamber"
 '
-echo "config seed present (presets: default-go + my-preset-glm-skills; user-level skills preinstalled; chisle ruleset + v2 plugin)"
+echo "config seed present (presets: default-go + my-preset-glm-skills + harden; user-level skills preinstalled; chisle ruleset + v2 plugin)"
 
 echo "== PII redaction (mode-aware)"
 pii_mode="$(compose exec -T --user harness "$SERVICE" sh -c 'printf %s "${HARNESS_PII_MODE:-enforce}"' 2>/dev/null || true)"
@@ -664,6 +839,436 @@ PII_RESTORE_SECRET_CHECK
   pii_e2e_stub_provider
 fi
 
+# --- hardened profile assertions -------------------------------------------
+# Everything below runs ONLY with --profile harden. The everyday run never
+# enters this block, so its behaviour is unchanged.
+if [ "$PROFILE" = "harden" ]; then
+  echo "== hardened profile"
+
+  # 1. Static contract of the hardened compose file. Rendered in a subshell with
+  # HARNESS_PROJECT_NAME unset: the isolated run exports harness-verify (project
+  # isolation), while the hardened file's own project name must stay
+  # ai-harness-harden unless the operator overrides it.
+  harden_static="$(unset HARNESS_PROJECT_NAME; docker compose -f docker-compose.harden.yml config 2>/dev/null)" || {
+    echo "docker-compose.harden.yml does not render (docker compose config failed)" >&2
+    exit 1
+  }
+  harden_name="$(printf '%s\n' "$harden_static" | sed -n 's/^name: //p' | head -n 1)"
+  [ "$harden_name" = "ai-harness-harden" ] || {
+    echo "docker-compose.harden.yml project name is '${harden_name:-unknown}', expected ai-harness-harden" >&2
+    exit 1
+  }
+  grep -q 'HARNESS_PROJECT_NAME:-ai-harness-harden' docker-compose.harden.yml || {
+    echo "docker-compose.harden.yml no longer declares name: \${HARNESS_PROJECT_NAME:-ai-harness-harden} (operator override lost)" >&2
+    exit 1
+  }
+  echo "hardened project name: $harden_name (separate from the everyday project)"
+
+  # The everyday example must not resolve to the hardened project: a shared
+  # project name would let one profile recreate the other's containers.
+  everyday_name="$(unset HARNESS_PROJECT_NAME; docker compose -f docker-compose.pii.yml config 2>/dev/null | sed -n 's/^name: //p' | head -n 1)"
+  [ -n "$everyday_name" ] || {
+    echo "docker-compose.pii.yml does not render; cannot compare project names" >&2
+    exit 1
+  }
+  [ "$everyday_name" != "$harden_name" ] || {
+    echo "docker-compose.pii.yml resolves to the hardened project name ($harden_name); the everyday stack is no longer separate" >&2
+    exit 1
+  }
+
+  # Only the harness service block, so a mount or variable elsewhere cannot
+  # satisfy the assertion.
+  harden_harness="$(printf '%s\n' "$harden_static" | awk '
+    /^  [A-Za-z0-9_.-]+:$/ { svc=$0; sub(/^  /, "", svc); sub(/:$/, "", svc); next }
+    svc == "harness" { print }
+  ')"
+  [ -n "$harden_harness" ] || {
+    echo "docker-compose.harden.yml renders no harness service" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qF "source: $HARNESS_SENSITIVE_DIR" || {
+    echo "hardened harness service does not mount the sensitive source ($HARNESS_SENSITIVE_DIR)" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qF 'target: /sensitive' || {
+    echo "hardened harness service mounts no /sensitive target" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -A2 -F 'target: /sensitive' | grep -qF 'read_only: true' || {
+    echo "/sensitive is not a read-only mount in the hardened harness service" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qE '^ +HARNESS_PROFILE: harden$' || {
+    echo "hardened harness service does not set HARNESS_PROFILE: harden" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qE '^ +HARNESS_PII_SCOPE: harden$' || {
+    echo "hardened harness service does not set HARNESS_PII_SCOPE: harden" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qE '^ +HARNESS_PII_STATE_DIR: .+' || {
+    echo "hardened harness service does not set HARNESS_PII_STATE_DIR" >&2
+    exit 1
+  }
+  echo "hardened compose contract present (/sensitive:ro, HARNESS_PROFILE, PII scope + state dir)"
+
+  # 2. The running container received that profile, and NOT the everyday values.
+  # Compose reads ./.env unless --env-file is given, so without .env.harden the
+  # everyday preset pin can leak in: assert the hardened pin and a token key that
+  # differs from the everyday one (best effort — only when .env carries it).
+  harden_everyday_key=""
+  if [ -f .env ]; then
+    # Octal escapes keep the quote stripping readable: 042 = ", 047 = '.
+    harden_everyday_key="$(sed -n 's/^HARNESS_PII_TOKEN_KEY=//p' .env | tail -n 1 | tr -d '\042\047')"
+  fi
+  if [ -n "$harden_everyday_key" ]; then
+    echo "harden: comparing the in-container token key against .env's (must differ)"
+  elif [ -f .env ]; then
+    echo "warning: .env has no HARNESS_PII_TOKEN_KEY; the key-difference assertion is skipped"
+  else
+    echo "warning: no .env file; the key-difference assertion is skipped"
+  fi
+  if ! compose exec -T -e HARDEN_EVERYDAY_TOKEN_KEY="$harden_everyday_key" --user harness "$SERVICE" sh -s <<'HARDEN_ENV_CHECK'
+set -eu
+test "${HARNESS_PROFILE:-}" = harden
+test "${HARNESS_PII_SCOPE:-}" = harden
+test -n "${HARNESS_PII_STATE_DIR:-}"
+test "${OMO_SLIM_PRESET:-}" = harden
+test -n "${HARNESS_PII_TOKEN_KEY:-}"
+if [ -n "${HARDEN_EVERYDAY_TOKEN_KEY:-}" ]; then
+  test "$HARNESS_PII_TOKEN_KEY" != "$HARDEN_EVERYDAY_TOKEN_KEY"
+fi
+HARDEN_ENV_CHECK
+  then
+    echo "hardened profile: in-container env is not harden (HARNESS_PROFILE/HARNESS_PII_SCOPE/HARNESS_PII_STATE_DIR/OMO_SLIM_PRESET) or the token key matches the everyday .env" >&2
+    echo "hint: compose reads ./.env unless --env-file is given; deploy with --env-file .env.harden (the gate does when that file exists)" >&2
+    exit 1
+  fi
+  echo "in-container profile env: harden (scope, state dir, preset pin; token key distinct from .env)"
+
+  # 3. Managed policy file: root-owned, 0644, no .jsonc shadow, and the shape the
+  # entrypoint's hardened boot writes (deny-catch-alls first, allows after).
+  if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_MANAGED_CHECK'
+set -eu
+managed=/etc/opencode/opencode.json
+test -f "$managed"
+test "$(stat -c %U:%G "$managed")" = root:root
+test "$(stat -c %a "$managed")" = 644
+test ! -e /etc/opencode/opencode.jsonc
+HARDEN_MANAGED_CHECK
+  then
+    echo "managed policy /etc/opencode/opencode.json missing, not root:root 0644, or shadowed by opencode.jsonc" >&2
+    exit 1
+  fi
+  compose exec -T --user harness "$SERVICE" cat /etc/opencode/opencode.json \
+    >"$HARDEN_SCRATCH/opencode-managed.json" || {
+    echo "cannot read the managed policy out of the container" >&2
+    exit 1
+  }
+  if ! compose exec -T --user harness "$SERVICE" jq -e '
+    . as $c
+    | ($c.policies // []) as $pol
+    | ($c.permissions // []) as $perm
+    | ($perm | to_entries) as $pe
+    | ([ $pol[] | select(.action == "tool.use") ][0]) as $tool0
+    | ([ $pol | to_entries[] | select(.value.action == "plugin.use" and .value.effect == "deny" and .value.resource == "*") | .key ][0]) as $pdeny
+    | ([ $pol | to_entries[] | select(.value.action == "plugin.use" and .value.effect == "allow") | .key ][0]) as $pallow
+    | ([ $pol[] | select(.action == "plugin.use" and .effect == "allow") | .resource ]) as $ptargets
+    | ([ $perm | to_entries[] | select(.value.action == "*" and .value.resource == "*" and .value.effect == "deny") | .key ][0]) as $pdenyall
+    | ([ $c.plugins[]? | if type == "string" then . else (.package // "") end ]) as $mplugins
+    | (($c.policies | type) == "array")
+      and ($tool0 != null and $tool0.resource == "*" and $tool0.effect == "deny")
+      and ($pdeny != null and $pallow != null and $pallow > $pdeny)
+      and (any($ptargets[]; . == "/opt/harness/pii-plugin"))
+      and (all($ptargets[]; test("^/")))
+      and (any($mplugins[]; . == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/")))
+      and (($c.permissions | type) == "array")
+      and ($pdenyall != null)
+      and (all(["read","edit","question","todowrite","subagent","grep","glob","skill"][];
+              . as $act | any($pe[]; .value.action == $act and .value.effect == "allow" and .key > $pdenyall)))
+  ' <"$HARDEN_SCRATCH/opencode-managed.json" >/dev/null; then
+    echo "managed policy shape is wrong (tool.use catch-all, plugin.use order/targets, managed plugins, permissions allow-list)" >&2
+    sed -n '1,80p' "$HARDEN_SCRATCH/opencode-managed.json" >&2 || true
+    exit 1
+  fi
+  echo "managed policy: deny-catch-alls first, absolute plugin allow-list, gated permissions allow-list"
+
+  # 4. Immutability for the harness user (the file is the policy; a writable
+  # copy would be no policy at all).
+  if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_IMMUTABLE_CHECK'
+set -eu
+if sh -c 'echo x >> /etc/opencode/opencode.json' 2>/dev/null; then
+  echo "managed policy is writable by the harness user" >&2
+  exit 1
+fi
+if sh -c 'touch /etc/opencode/probe' 2>/dev/null; then
+  rm -f /etc/opencode/probe 2>/dev/null || true
+  echo "managed policy directory is writable by the harness user" >&2
+  exit 1
+fi
+HARDEN_IMMUTABLE_CHECK
+  then
+    echo "managed policy is not immutable for the harness user" >&2
+    exit 1
+  fi
+  echo "managed policy immutable for the harness user (file append and directory write refused)"
+
+  # 5. /sensitive: mounted, read-only, and unreadable when the host dir is the
+  # root-owned 0700 the contract requires. That ownership probe needs root or
+  # passwordless sudo on the host; without either, the manifest below stays
+  # unverified and the run is CONDITIONAL (exit 1 at the end), never green.
+  compose exec -T --user harness "$SERVICE" test -d /sensitive || {
+    echo "/sensitive is not mounted in the hardened container" >&2
+    exit 1
+  }
+  if compose exec -T --user harness "$SERVICE" sh -c 'touch /sensitive/.probe 2>/dev/null'; then
+    echo "/sensitive is writable in the hardened container (expected a read-only mount)" >&2
+    exit 1
+  fi
+  echo "/sensitive mounted read-only (write refused)"
+  if [ "$SENSITIVE_PERMS_OK" = "1" ]; then
+    if compose exec -T --user harness "$SERVICE" sh -c 'ls /sensitive >/dev/null 2>&1'; then
+      echo "/sensitive is listable by the harness user; expected a root-owned 0700 sensitive dir" >&2
+      exit 1
+    fi
+    echo "/sensitive not listable by the harness user (root-owned 0700)"
+  else
+    echo "warning: /sensitive ownership probe skipped (requires a root-owned sensitive dir; need root or passwordless sudo)" >&2
+  fi
+
+  # Minimal GET/POST client for the running OpenCode server, reusing the
+  # discovery the PII section proved works: find the managed `opencode serve`
+  # process, read its port and password from /proc, then talk to 127.0.0.1 with
+  # basic auth (username "opencode").
+  opencode_api() {
+    compose exec -T -e OAG_METHOD="$1" -e OAG_PATH="$2" --user harness "$SERVICE" sh -s <<'OPENCODE_API'
+set -eu
+pid=""
+for d in /proc/[0-9]*; do
+  args=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null) || continue
+  first=$(printf '%s\n' "$args" | head -n 1)
+  case "$first" in opencode|*/opencode) ;; *) continue ;; esac
+  printf '%s\n' "$args" | grep -qx serve || continue
+  pid=${d#/proc/}
+  break
+done
+test -n "$pid"
+args=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)
+port=$(printf '%s\n' "$args" | grep -A1 '^--port$' | tail -n 1)
+test -n "$port"
+envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || exit 1
+password=$(printf '%s\n' "$envs" | sed -n 's/^OPENCODE_PASSWORD=//p' | head -n 1)
+test -n "$password" || password=$(printf '%s\n' "$envs" | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -n 1)
+test -n "$password"
+OAG_PORT="$port" OAG_PASSWORD="$password" node -e '
+const port = process.env.OAG_PORT
+const password = process.env.OAG_PASSWORD
+fetch("http://127.0.0.1:" + port + process.env.OAG_PATH, {
+  method: process.env.OAG_METHOD,
+  headers: {
+    authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64"),
+    accept: "application/json",
+  },
+  signal: AbortSignal.timeout(20000),
+})
+  .then(async (r) => {
+    const body = await r.text()
+    if (!r.ok) {
+      process.stderr.write("HTTP " + r.status + ": " + body + "\n")
+      process.exit(1)
+    }
+    process.stdout.write(body)
+  })
+  .catch((e) => {
+    process.stderr.write(String(e) + "\n")
+    process.exit(1)
+  })
+'
+OPENCODE_API
+  }
+
+  # 6. Catalog probe. OpenCode v2.3.0 exposes no tool/plugin catalog route (the
+  # protocol groups under packages/protocol/src/groups/ have none), but
+  # GET /api/agent returns every agent's effective permission ruleset
+  # (Agent.Info.permissions). Evaluate the tool ids against that ruleset the way
+  # the server does: the LAST matching rule wins, default "ask". The managed
+  # permissions deny-catch-all therefore has to lose to the gated allows and win
+  # for the raw primitives this build actually gates by action. `write` needs no
+  # entry of its own (the tool asserts the `edit` action, which is allow-listed
+  # alongside `edit:*` in the policy), and `bash` is not a v2.3.0 action (the
+  # shell tool asserts `shell`), so asserting either would be vacuous.
+  echo "waiting for the running OpenCode server (GET /api/agent)"
+  harden_agents=""
+  harden_try=0
+  while [ "$harden_try" -lt 12 ]; do
+    if harden_agents="$(opencode_api GET /api/agent 2>/dev/null)" && [ -n "$harden_agents" ]; then
+      break
+    fi
+    harden_agents=""
+    harden_try=$((harden_try + 1))
+    sleep 5
+  done
+  if [ -n "$harden_agents" ]; then
+    if ! printf '%s' "$harden_agents" | compose exec -T --user harness "$SERVICE" jq -e '
+      def gm($s; $p):
+        if $p == "*" then true
+        elif $p == $s then true
+        elif ($p | endswith("*")) then ($s | startswith($p[0:($p | length) - 1]))
+        elif ($p | startswith("*")) then ($s | endswith($p[1:]))
+        else false end;
+      def ev($rules; $a; $r):
+        ([ $rules[] | select(gm($a; .action) and gm($r; .resource)) ] | last | .effect) // "ask";
+      (.data | length) > 0
+      and (([.data[] | select(.id == "build")][0] // .data[0]) as $agent
+        | (all(["read","edit","question","todowrite","subagent","grep","glob","skill"][];
+               . as $a | ev($agent.permissions; $a; "probe") == "allow"))
+          and (all(["webfetch","websearch","shell","mcp"][];
+                   . as $a | ev($agent.permissions; $a; "probe") == "deny")))
+    ' >/dev/null; then
+      echo "hardened catalog: the running server still allows webfetch/websearch/shell/mcp or denies a gated tool (GET /api/agent)" >&2
+      exit 1
+    fi
+    echo "hardened catalog: gated tools allowed; webfetch, websearch, shell and mcp denied (GET /api/agent permission rulesets)"
+  else
+    # Static shape (check 3) plus a CLI sanity check is the strongest evidence
+    # available without the server API; say so instead of pretending.
+    compose exec -T --user harness "$SERVICE" sh -c 'opencode --version >/dev/null' || {
+      echo "hardened catalog: OpenCode server API unreachable and the opencode CLI is broken" >&2
+      exit 1
+    }
+    echo "warning: dynamic catalog probe unavailable in this OpenCode build; relied on the managed policy shape"
+  fi
+
+  # 7. Managed-plugin probe. The entrypoint re-registers the PII plugin in the
+  # USER config on every start, which would make "the plugin survives" trivial.
+  # So: remove the user-layer entry, reload the RUNNING server (POST
+  # /api/location/reload, the pinned build's config-reload route), then prove
+  # the plugin is still registered in the effective plugin list — i.e. the
+  # managed layer in /etc/opencode supplied it. The user file is restored
+  # afterwards, because later sections assert the entrypoint's registration.
+  harden_user_cfg="$HARDEN_SCRATCH/opencode-user.json"
+  compose exec -T --user harness "$SERVICE" cat /home/harness/.config/opencode/opencode.json \
+    >"$harden_user_cfg" || {
+    echo "cannot back up the user-layer opencode.json" >&2
+    exit 1
+  }
+  if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_PLUGIN_STRIP'
+set -eu
+cfg="$HOME/.config/opencode/opencode.json"
+jq '.plugins = [ .plugins[]? | select(((if type == "string" then . else (.package // "") end) | startswith("/opt/harness/pii-plugin")) | not) ]' \
+  "$cfg" >"$cfg.tmp"
+mv "$cfg.tmp" "$cfg"
+jq -e '[.plugins[]? | if type == "string" then . else (.package // "") end]
+  | any(startswith("/opt/harness/pii-plugin")) | not' "$cfg" >/dev/null
+HARDEN_PLUGIN_STRIP
+  then
+    echo "cannot remove the user-layer PII plugin entry (probe setup failed)" >&2
+    exit 1
+  fi
+  harden_reload_epoch="$(date +%s)"
+  harden_reloaded=0
+  harden_proof="managed"
+  if opencode_api POST /api/location/reload >/dev/null 2>&1; then
+    harden_reloaded=1
+  fi
+  if [ "$harden_reloaded" != "1" ]; then
+    # No reload route callable here: restart and say what that weakens (the
+    # entrypoint re-registers the user-layer entry on start, so a restart cannot
+    # attribute the surviving registration to the managed layer). The epoch is
+    # NOT re-baselined, so the boot-time plugin heartbeat still counts as fresh.
+    harden_proof="restart"
+    echo "warning: POST /api/location/reload unavailable; restarting the harness service instead" >&2
+    echo "warning: the entrypoint re-registers the user-layer plugin on restart; the managed-layer proof is weaker" >&2
+    compose restart "$SERVICE" >/dev/null
+    wait_healthy || {
+      echo "hardened plugin probe: the restarted harness did not become healthy" >&2
+      exit 1
+    }
+  fi
+  harden_plugin_ok=0
+  harden_beat_ok=0
+  harden_beat_probed=0
+  harden_try=0
+  while [ "$harden_try" -lt 30 ]; do
+    if harden_plugins="$(opencode_api GET /api/plugin 2>/dev/null)" && [ -n "$harden_plugins" ]; then
+      if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
+        [ .data[]
+          | select(((.source.target // .source.path // "") | (. == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/"))))
+        ] as $p
+        | (($p | length) > 0) and ($p | all(.state.status == "active"))
+      ' >/dev/null 2>&1; then
+        harden_plugin_ok=1
+        break
+      fi
+    fi
+    harden_beat_probed=1
+    if compose exec -T -e HARDEN_RELOAD_EPOCH="$harden_reload_epoch" --user harness "$SERVICE" sh -s <<'HARDEN_BEAT_PROBE' 2>/dev/null; then
+set -eu
+beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
+test -f "$beat"
+mtime=$(stat -c %Y "$beat" 2>/dev/null || echo 0)
+test "$mtime" -ge "$HARDEN_RELOAD_EPOCH"
+age=$(($(date +%s) - mtime))
+test "$age" -le 300
+HARDEN_BEAT_PROBE
+      harden_beat_ok=1
+      break
+    fi
+    harden_try=$((harden_try + 1))
+    sleep 5
+  done
+  # Restore the user layer first: the remaining sections assert it.
+  compose exec -T --user harness "$SERVICE" sh -c 'cat > "$HOME/.config/opencode/opencode.json"' \
+    <"$harden_user_cfg" || {
+    echo "cannot restore the user-layer opencode.json after the plugin probe" >&2
+    exit 1
+  }
+  compose exec -T --user harness "$SERVICE" sh -c '
+    jq -e "[.plugins[]? | if type == \"string\" then . else (.package // \"\") end]
+      | any(startswith(\"/opt/harness/pii-plugin\"))" "$HOME/.config/opencode/opencode.json" >/dev/null
+  ' || {
+    echo "user-layer opencode.json was not restored with the PII plugin entry" >&2
+    exit 1
+  }
+  opencode_api POST /api/location/reload >/dev/null 2>&1 || true
+  if [ "$harden_plugin_ok" = "1" ]; then
+    if [ "$harden_proof" = "managed" ]; then
+      echo "managed layer re-supplied the PII plugin after its user-layer entry was removed (GET /api/plugin, state active)"
+    else
+      echo "plugin still active after user-layer removal (proof: service restart — entrypoint re-registration cannot be ruled out; managed-file shape assertion is the primary evidence)"
+    fi
+  elif [ "$harden_beat_ok" = "1" ]; then
+    if [ "$harden_proof" = "managed" ]; then
+      echo "PII plugin heartbeat refreshed after the user-layer entry was removed (managed layer supplied the plugin)"
+    else
+      echo "PII plugin heartbeat fresh after user-layer removal (proof: service restart — entrypoint re-registration cannot be ruled out; managed-file shape assertion is the primary evidence)"
+    fi
+  else
+    echo "the PII plugin was not reloaded after removing the user-layer entry (proof: $harden_proof)" >&2
+    exit 1
+  fi
+  if [ "$harden_beat_probed" = "1" ] && [ "$harden_beat_ok" != "1" ]; then
+    echo "warning: PII heartbeat did not refresh after the config reload; residual: a fresh heartbeat needs a plugin hook init, which a reload may not perform for an unconfigured plugin instance" >&2
+  fi
+  echo "user-layer opencode.json restored after the managed-plugin probe"
+
+  # 8. Everyday isolation, statically: the everyday contract must not know the
+  # hardened variables, so a harden boot can never leak into it.
+  if grep -qE 'HARNESS_PROFILE|HARNESS_SENSITIVE_DIR' docker-compose.pii.yml; then
+    echo "docker-compose.pii.yml references the hardened profile (HARNESS_PROFILE/HARNESS_SENSITIVE_DIR); the everyday contract must stay untouched" >&2
+    exit 1
+  fi
+  echo "everyday example carries no hardened-profile variables"
+
+  # The core lockout (a /sensitive the harness user cannot read) stays unproven
+  # without a root-owned 0700 dir. Say so and refuse to look green: the flag
+  # keeps the summary line below, the exit status does not.
+  if [ "$SENSITIVE_PERMS_OK" != "1" ]; then
+    HARDEN_CONDITIONAL=1
+    echo "hardened verify: CONDITIONAL — sensitive-dir ownership unverified (need root or passwordless sudo); refusing to report PASS" >&2
+  fi
+fi
+
 echo "== PII fixture eval (offline)"
 if command -v node >/dev/null 2>&1; then
   node scratch/pii-eval/eval.mjs \
@@ -851,6 +1456,12 @@ if [ "$MODE" = "isolated" ]; then
   down_isolated
   trap - EXIT
   if [ "$VERIFY_AUTO" -eq 1 ]; then
+    # The hardened run makes its scratch sensitive dir root-owned; hand it back
+    # before removal (harmless no-op for the everyday profile, which never sets
+    # the flag).
+    if [ "$SENSITIVE_PERMS_OK" = "1" ] && [ -n "${HARNESS_SENSITIVE_DIR:-}" ]; then
+      sudo -n chown -R "$(id -u):$(id -g)" "$HARNESS_SENSITIVE_DIR" 2>/dev/null || true
+    fi
     rm -rf "$VERIFY_ROOT"
     echo "scratch state removed: $VERIFY_ROOT"
   else
@@ -862,4 +1473,12 @@ else
   echo
   echo "ALL CHECKS PASSED"
   echo "Open the UI on the port from HARNESS_PORT in .env and sign in with OPENCHAMBER_UI_PASSWORD."
+fi
+
+# A CONDITIONAL hardened run must never look green: the summary above still
+# prints (operators read it), the exit status does not. See the hardened
+# section's sensitive-dir ownership probe.
+if [ "$HARDEN_CONDITIONAL" = "1" ]; then
+  echo "hardened verify: CONDITIONAL — refusing to report PASS (exit 1)" >&2
+  exit 1
 fi

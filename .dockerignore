@@ -1,8 +1,11 @@
 .git
 .gitignore
 .env
+.env.harden
 data/
 workspace/
+# Sensitive data must never enter a build context.
+sensitive/
 README.md
 codemap.md
 PLAN-REVIEW-pii.md
