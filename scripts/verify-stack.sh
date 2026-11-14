@@ -19,7 +19,7 @@ SERVICE="harness"
 MARKER="/home/harness/.harness-verify"
 VERIFY_PROJECT="harness-verify"
 # Deploy profile: empty = the everyday stack, "harden" = the hardened profile
-# (separate compose file, managed policy, /sensitive lockout). Every
+# (separate compose file, managed policy, gated /sensitive). Every
 # profile-specific code path below is gated on this value, so the no-flag run
 # behaves exactly as before.
 PROFILE=""
@@ -28,12 +28,17 @@ PROFILE=""
 # base volume list, and the scratch root it lives in.
 HARDEN_VERIFY_OVERLAY=""
 HARDEN_SCRATCH=""
-# 1 only when the scratch sensitive dir could be made root-owned 0700 (the
-# probes that depend on that require root or passwordless sudo).
+# 1 only when the scratch sensitive dir could be made root-owned and
+# harness-readable 0755 (the probes that depend on that require root or
+# passwordless sudo).
 SENSITIVE_PERMS_OK=0
-# Hardened run whose core lockout stayed unproven: the summary still prints, the
+# Hardened run whose core gate stayed unproven: the summary still prints, the
 # exit status must not be 0.
 HARDEN_CONDITIONAL=0
+# 1 when --profile harden ran without HARNESS_VERIFY_PII_E2E=1: the gate session
+# canary was not proven end to end. Reported in the summary so a green CI run
+# without the e2e is visible instead of silent.
+HARDEN_E2E_SKIPPED=0
 # --env-file for every compose call in hardened mode (see below). Empty = compose
 # reads ./.env as usual.
 HARDEN_ENV_FILE=""
@@ -245,26 +250,47 @@ if [ "$PROFILE" = "harden" ] && [ "$MODE" = "isolated" ]; then
   }
 
   # Sensitive source for the isolated run. The hardened contract requires a
-  # root:root 0700 directory; a plain user-owned dir cannot demonstrate the
-  # lockout, so the run is not allowed to end green without it: root first (no
-  # sudo needed), then passwordless sudo, and otherwise the hardened section
-  # reports CONDITIONAL and the script exits 1 (CI must not see a pass).
+  # root:root directory that the harness user can READ (not write; the :ro mount
+  # blocks writes) — builtin read/grep/glob are denied, so the gate tools are the
+  # only reader and they need traversal. A user-owned dir cannot demonstrate the
+  # ownership half of the contract, so the run refuses to end green without it:
+  # root first (no sudo needed), then passwordless sudo, otherwise the hardened
+  # section reports CONDITIONAL and the script exits 1 (CI must not see a pass).
   HARNESS_SENSITIVE_DIR="$(mktemp -d "$HARDEN_SCRATCH/sensitive.XXXXXX")" || {
     echo "cannot create the scratch sensitive dir under $HARDEN_SCRATCH" >&2
     exit 1
   }
   export HARNESS_SENSITIVE_DIR
+  # Canary fixtures, written while the dir is still ours (before the chown):
+  # the gate probes below read canary.log and expect EMAIL_/PHONE_ tokens, and
+  # expect the symlink, out-of-root symlink and binary file to be refused. The
+  # phone uses the self-test's 11-digit international form so the pattern engine
+  # mints it deterministically (seed/sensitive-gate/self-test.ts PHONE).
+  HARDEN_CANARY_EMAIL="hardened-canary-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')@example.com"
+  HARDEN_CANARY_PHONE="+48 601 234 567"
+  printf 'canary contact: %s phone %s\n' "$HARDEN_CANARY_EMAIL" "$HARDEN_CANARY_PHONE" \
+    >"$HARNESS_SENSITIVE_DIR/canary.log" || {
+    echo "cannot write the canary file under $HARNESS_SENSITIVE_DIR" >&2
+    exit 1
+  }
+  ln -s canary.log "$HARNESS_SENSITIVE_DIR/link.log" 2>/dev/null || true
+  ln -s /etc/passwd "$HARNESS_SENSITIVE_DIR/escape.log" 2>/dev/null || true
+  printf 'binary\000probe\001\002\000\000tail\n' >"$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null || true
   if [ "$(id -u)" = "0" ]; then
-    if chown root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
-       chmod 700 "$HARNESS_SENSITIVE_DIR" 2>/dev/null; then
+    if chown -R root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       chmod 755 "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       chmod 644 "$HARNESS_SENSITIVE_DIR/canary.log" 2>/dev/null &&
+       chmod 644 "$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null; then
       SENSITIVE_PERMS_OK=1
     fi
-  elif sudo -n chown root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
-       sudo -n chmod 700 "$HARNESS_SENSITIVE_DIR" 2>/dev/null; then
+  elif sudo -n chown -R root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       sudo -n chmod 755 "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
+       sudo -n chmod 644 "$HARNESS_SENSITIVE_DIR/canary.log" 2>/dev/null &&
+       sudo -n chmod 644 "$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null; then
     SENSITIVE_PERMS_OK=1
   fi
   if [ "$SENSITIVE_PERMS_OK" != "1" ]; then
-    echo "warning: cannot make the scratch sensitive dir root-owned 0700 (need root or passwordless sudo); the run will report CONDITIONAL and exit 1" >&2
+    echo "warning: cannot make the scratch sensitive dir root-owned 0755 (need root or passwordless sudo); the run will report CONDITIONAL and exit 1" >&2
   fi
 
   if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
@@ -970,28 +996,39 @@ HARDEN_MANAGED_CHECK
     | ($c.policies // []) as $pol
     | ($c.permissions // []) as $perm
     | ($perm | to_entries) as $pe
-    | ([ $pol[] | select(.action == "tool.use") ][0]) as $tool0
+    | ([ $pol | to_entries[] | select(.value.action == "tool.use") ]) as $tool
+    | ([ $tool[] | select(.value.effect == "deny" and .value.resource == "*") ][0]) as $tdeny
+    | ([ $tool[] | select(.value.effect == "allow") | .value.resource ]) as $tallows
     | ([ $pol | to_entries[] | select(.value.action == "plugin.use" and .value.effect == "deny" and .value.resource == "*") | .key ][0]) as $pdeny
     | ([ $pol | to_entries[] | select(.value.action == "plugin.use" and .value.effect == "allow") | .key ][0]) as $pallow
     | ([ $pol[] | select(.action == "plugin.use" and .effect == "allow") | .resource ]) as $ptargets
     | ([ $perm | to_entries[] | select(.value.action == "*" and .value.resource == "*" and .value.effect == "deny") | .key ][0]) as $pdenyall
     | ([ $c.plugins[]? | if type == "string" then . else (.package // "") end ]) as $mplugins
     | (($c.policies | type) == "array")
-      and ($tool0 != null and $tool0.resource == "*" and $tool0.effect == "deny")
+      and ($tdeny != null)
+      and (all($tool[]; .key >= $tdeny.key))
+      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
+              . as $act | any($tallows[]; . == ($act + ":*"))))
+      and (all($tallows[]; (test("^(read|grep|glob)(:.*)?$") | not)))
       and ($pdeny != null and $pallow != null and $pallow > $pdeny)
       and (any($ptargets[]; . == "/opt/harness/pii-plugin"))
+      and (any($ptargets[]; . == "/opt/harness/sensitive-gate"))
+      and (any($ptargets[]; endswith("/plugins/*")))
+      and (any($ptargets[]; endswith("/plugin/*")))
       and (all($ptargets[]; test("^/")))
       and (any($mplugins[]; . == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/")))
+      and (any($mplugins[]; . == "/opt/harness/sensitive-gate" or startswith("/opt/harness/sensitive-gate/")))
       and (($c.permissions | type) == "array")
       and ($pdenyall != null)
-      and (all(["read","edit","question","todowrite","subagent","grep","glob","skill"][];
+      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
               . as $act | any($pe[]; .value.action == $act and .value.effect == "allow" and .key > $pdenyall)))
+      and (all($pe[]; ((.value.action == "read" or .value.action == "grep" or .value.action == "glob") and .value.effect == "allow") | not))
   ' <"$HARDEN_SCRATCH/opencode-managed.json" >/dev/null; then
-    echo "managed policy shape is wrong (tool.use catch-all, plugin.use order/targets, managed plugins, permissions allow-list)" >&2
+    echo "managed policy shape is wrong (tool.use catch-all, gated tool allow-list without read/grep/glob, plugin.use order/targets incl. sensitive-gate, managed plugins, permissions allow-list)" >&2
     sed -n '1,80p' "$HARDEN_SCRATCH/opencode-managed.json" >&2 || true
     exit 1
   fi
-  echo "managed policy: deny-catch-alls first, absolute plugin allow-list, gated permissions allow-list"
+  echo "managed policy: deny-catch-alls first, absolute plugin allow-list (pii-plugin + sensitive-gate), builtin read/grep/glob denied in both channels"
 
   # 4. Immutability for the harness user (the file is the policy; a writable
   # copy would be no policy at all).
@@ -1013,10 +1050,12 @@ HARDEN_IMMUTABLE_CHECK
   fi
   echo "managed policy immutable for the harness user (file append and directory write refused)"
 
-  # 5. /sensitive: mounted, read-only, and unreadable when the host dir is the
-  # root-owned 0700 the contract requires. That ownership probe needs root or
-  # passwordless sudo on the host; without either, the manifest below stays
-  # unverified and the run is CONDITIONAL (exit 1 at the end), never green.
+  # 5. /sensitive: mounted, read-only, root-owned and READABLE by the harness
+  # user (0755, or 0750 with group = PGID). Read access is required: the gate
+  # tools run in-process as that user, while the :ro mount blocks writes. The
+  # ownership/mode probe needs root or passwordless sudo on the host; without
+  # either, the manifest below stays unverified and the run is CONDITIONAL
+  # (exit 1 at the end), never green.
   compose exec -T --user harness "$SERVICE" test -d /sensitive || {
     echo "/sensitive is not mounted in the hardened container" >&2
     exit 1
@@ -1027,13 +1066,21 @@ HARDEN_IMMUTABLE_CHECK
   fi
   echo "/sensitive mounted read-only (write refused)"
   if [ "$SENSITIVE_PERMS_OK" = "1" ]; then
-    if compose exec -T --user harness "$SERVICE" sh -c 'ls /sensitive >/dev/null 2>&1'; then
-      echo "/sensitive is listable by the harness user; expected a root-owned 0700 sensitive dir" >&2
+    sens_mode="$(compose exec -T --user harness "$SERVICE" stat -c %a /sensitive 2>/dev/null | tr -d ' \r\n')"
+    case "$sens_mode" in
+      755|750) ;;
+      *)
+        echo "/sensitive mode is ${sens_mode:-unknown}; expected 755 (or 750 with group = PGID)" >&2
+        exit 1
+        ;;
+    esac
+    if ! compose exec -T --user harness "$SERVICE" sh -c 'ls /sensitive >/dev/null 2>&1'; then
+      echo "/sensitive is not listable by the harness user; the gate tools cannot read it (expected a root-owned, harness-readable dir)" >&2
       exit 1
     fi
-    echo "/sensitive not listable by the harness user (root-owned 0700)"
+    echo "/sensitive listable by the harness user (root-owned $sens_mode; writes blocked by :ro)"
   else
-    echo "warning: /sensitive ownership probe skipped (requires a root-owned sensitive dir; need root or passwordless sudo)" >&2
+    echo "warning: /sensitive ownership probe skipped (requires a root-owned 0755 sensitive dir; need root or passwordless sudo)" >&2
   fi
 
   # Minimal GET/POST client for the running OpenCode server, reusing the
@@ -1041,7 +1088,7 @@ HARDEN_IMMUTABLE_CHECK
   # process, read its port and password from /proc, then talk to 127.0.0.1 with
   # basic auth (username "opencode").
   opencode_api() {
-    compose exec -T -e OAG_METHOD="$1" -e OAG_PATH="$2" --user harness "$SERVICE" sh -s <<'OPENCODE_API'
+    compose exec -T -e OAG_METHOD="$1" -e OAG_PATH="$2" -e OAG_BODY="${3:-}" --user harness "$SERVICE" sh -s <<'OPENCODE_API'
 set -eu
 pid=""
 for d in /proc/[0-9]*; do
@@ -1063,12 +1110,15 @@ test -n "$password"
 OAG_PORT="$port" OAG_PASSWORD="$password" node -e '
 const port = process.env.OAG_PORT
 const password = process.env.OAG_PASSWORD
+const body = process.env.OAG_BODY || ""
 fetch("http://127.0.0.1:" + port + process.env.OAG_PATH, {
   method: process.env.OAG_METHOD,
   headers: {
     authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64"),
     accept: "application/json",
+    ...(body ? { "content-type": "application/json" } : {}),
   },
+  ...(body ? { body } : {}),
   signal: AbortSignal.timeout(20000),
 })
   .then(async (r) => {
@@ -1096,7 +1146,9 @@ OPENCODE_API
   # for the raw primitives this build actually gates by action. `write` needs no
   # entry of its own (the tool asserts the `edit` action, which is allow-listed
   # alongside `edit:*` in the policy), and `bash` is not a v2.3.0 action (the
-  # shell tool asserts `shell`), so asserting either would be vacuous.
+  # shell tool asserts `shell`), so asserting either would be vacuous. The raw
+  # read primitives (`read`, `grep`, `glob`) must evaluate to deny: they are the
+  # symlink-following channel the gate exists to close.
   echo "waiting for the running OpenCode server (GET /api/agent)"
   harden_agents=""
   harden_try=0
@@ -1120,15 +1172,15 @@ OPENCODE_API
         ([ $rules[] | select(gm($a; .action) and gm($r; .resource)) ] | last | .effect) // "ask";
       (.data | length) > 0
       and (([.data[] | select(.id == "build")][0] // .data[0]) as $agent
-        | (all(["read","edit","question","todowrite","subagent","grep","glob","skill"][];
+        | (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
                . as $a | ev($agent.permissions; $a; "probe") == "allow"))
-          and (all(["webfetch","websearch","shell","mcp"][];
+          and (all(["webfetch","websearch","shell","mcp","read","grep","glob"][];
                    . as $a | ev($agent.permissions; $a; "probe") == "deny")))
     ' >/dev/null; then
-      echo "hardened catalog: the running server still allows webfetch/websearch/shell/mcp or denies a gated tool (GET /api/agent)" >&2
+      echo "hardened catalog: the running server still allows a raw/deferred tool (webfetch/websearch/shell/mcp/read/grep/glob) or denies a gated tool (GET /api/agent)" >&2
       exit 1
     fi
-    echo "hardened catalog: gated tools allowed; webfetch, websearch, shell and mcp denied (GET /api/agent permission rulesets)"
+    echo "hardened catalog: gated tools allowed; webfetch, websearch, shell, mcp and the raw read/grep/glob primitives denied (GET /api/agent permission rulesets)"
   else
     # Static shape (check 3) plus a CLI sanity check is the strongest evidence
     # available without the server API; say so instead of pretending.
@@ -1139,13 +1191,199 @@ OPENCODE_API
     echo "warning: dynamic catalog probe unavailable in this OpenCode build; relied on the managed policy shape"
   fi
 
-  # 7. Managed-plugin probe. The entrypoint re-registers the PII plugin in the
+  # 7. Gate self-test: the shipped plugin's own checks (path containment,
+  # symlink refusal, binary/oversize refusal, rg argument allowlist, token
+  # minting) run in-container as the harness user. These are the plugin's
+  # assertions, not ours; a green run means the interface it ships is intact.
+  if ! compose exec -T --user harness "$SERVICE" sh -c 'cd /opt/harness/sensitive-gate && bun run self-test.ts'; then
+    echo "sensitive-gate self-test failed (bun run self-test.ts in /opt/harness/sensitive-gate)" >&2
+    exit 1
+  fi
+  echo "sensitive-gate self-test passed (path/symlink/binary/rg/token checks in-container)"
+
+  # 8. Gate canary probe, directly in-container (no OpenCode session needed):
+  # read the canary through the gate's own pipeline (gate.ts, which the tools
+  # call before permission.assert) and assert the EMAIL_/PHONE_ token forms and
+  # no raw values; then assert the same pipeline refuses a symlink inside
+  # /sensitive, a symlink escaping it (/etc/passwd) and a binary file. A changed
+  # gate.ts surface downgrades the run to CONDITIONAL instead of pretending the
+  # gate was exercised.
+  compose exec -T --user harness "$SERVICE" sh -c 'rm -rf /tmp/harden-gate-probe && mkdir -p /tmp/harden-gate-probe' || {
+    echo "cannot prepare the gate probe dir in the container" >&2
+    exit 1
+  }
+  if ! compose exec -T --user harness "$SERVICE" sh -c 'cat > /tmp/harden-gate-probe/live.ts' <<'HARDEN_GATE_LIVE_TS'
+const mode = process.env.GATE_MODE ?? ""
+const target = process.env.GATE_PATH ?? ""
+if (!mode || !target) {
+  console.log("BAD_ARGS")
+  process.exit(4)
+}
+
+// Call the pipeline the tools call (gate.ts is Effect-free by design; the
+// permission.assert wrapper needs a session, this probe deliberately does not).
+let gate: any, cfgMod: any, tokMod: any, vaultMod: any, patterns: any
+try {
+  gate = await import("/opt/harness/sensitive-gate/gate.ts")
+  cfgMod = await import("/opt/harness/pii-plugin/config.ts")
+  tokMod = await import("/opt/harness/pii-plugin/tokenize.ts")
+  vaultMod = await import("/opt/harness/pii-plugin/vault.ts")
+  patterns = await import("/opt/harness/pii-plugin/patterns.ts")
+} catch (e: any) {
+  console.log("IMPORT_FAILED:" + String(e?.message ?? e))
+  process.exit(4)
+}
+for (const key of ["gateConfig", "resolveSensitiveTarget", "renderSensitiveTarget"]) {
+  if (typeof gate?.[key] !== "function") {
+    console.log("GATE_IFACE_UNSUPPORTED:" + key)
+    process.exit(3)
+  }
+}
+
+const config = cfgMod.loadConfig()
+const tokenKey = cfgMod.loadTokenKey(config)
+const settings = gate.gateConfig()
+let engine: any
+try {
+  const loaded = await patterns.loadPatternEngine({
+    url: config.analyzerUrl,
+    timeoutMs: Math.min(config.timeoutMs, 3000),
+  })
+  engine = loaded.engine
+} catch {
+  engine = patterns.fallbackEngine()
+}
+const store = vaultMod.getVaultStore(config.stateDir, {
+  vaultPath: config.vaultPath,
+  keyFile: config.vaultKeyFile,
+  rotate: config.rotateVaultKey,
+})
+const tokenService = tokMod.createTokenService({
+  key: tokenKey,
+  scope: config.scope,
+  isKnownToken: (token: string) => store.has(token),
+})
+const deps = {
+  engine,
+  tokenService,
+  roots: settings.roots,
+  maxBytes: settings.maxBytes,
+  maxEntries: settings.maxEntries,
+  pageLines: settings.pageLines,
+  pageBytes: settings.pageBytes,
+  searchMaxLines: settings.searchMaxLines,
+  searchLineChars: settings.searchLineChars,
+  searchTimeoutMs: settings.searchTimeoutMs,
+  rgBin: settings.rgBin,
+}
+
+const resolved = gate.resolveSensitiveTarget(target, settings.roots)
+if (!resolved.ok) {
+  if (mode === "refuse") {
+    console.log("REFUSED:" + String(resolved.message ?? ""))
+    process.exit(0)
+  }
+  console.log("ERROR:" + String(resolved.message ?? JSON.stringify(resolved)))
+  process.exit(2)
+}
+const rendered = gate.renderSensitiveTarget(resolved, { offset: 1, limit: 2000 }, deps)
+if (!rendered.ok) {
+  if (mode === "refuse") {
+    console.log("REFUSED:" + String(rendered.message ?? ""))
+    process.exit(0)
+  }
+  console.log("ERROR:" + String(rendered.message ?? JSON.stringify(rendered)))
+  process.exit(2)
+}
+if (mode === "read") {
+  console.log("RESULT:" + String(rendered.text ?? ""))
+  process.exit(0)
+}
+console.log("UNEXPECTED_ACCEPT:" + String(rendered.text ?? ""))
+process.exit(2)
+HARDEN_GATE_LIVE_TS
+  then
+    echo "cannot install the gate live probe in the container" >&2
+    exit 1
+  fi
+
+  harden_gate_run() {
+    compose exec -T -e GATE_MODE="$1" -e GATE_PATH="$2" --user harness "$SERVICE" \
+      bun run /tmp/harden-gate-probe/live.ts 2>&1
+  }
+  harden_gate_ok=1
+  harden_gate_iface=0
+  harden_gate_out="$HARDEN_SCRATCH/gate-read.out"
+  if harden_gate_run read /sensitive/canary.log >"$harden_gate_out" 2>&1; then
+    :
+  else
+    harden_gate_rc=$?
+    harden_gate_ok=0
+    if [ "$harden_gate_rc" = "3" ]; then
+      harden_gate_iface=1
+    else
+      echo "gate read of /sensitive/canary.log failed (exit $harden_gate_rc):" >&2
+      sed -n '1,20p' "$harden_gate_out" >&2 || true
+    fi
+  fi
+  if [ "$harden_gate_ok" = "1" ]; then
+    if ! grep -Eq 'EMAIL_[0-9A-F]{12}' "$harden_gate_out"; then
+      harden_gate_ok=0
+      echo "gate read returned no EMAIL_<12 hex> token:" >&2
+      sed -n '1,20p' "$harden_gate_out" >&2 || true
+    fi
+    if ! grep -Eq 'PHONE_[0-9A-F]{12}' "$harden_gate_out"; then
+      harden_gate_ok=0
+      echo "gate read returned no PHONE_<12 hex> token:" >&2
+      sed -n '1,20p' "$harden_gate_out" >&2 || true
+    fi
+    if grep -qF "$HARDEN_CANARY_EMAIL" "$harden_gate_out"; then
+      harden_gate_ok=0
+      echo "gate read leaked the raw canary email" >&2
+    fi
+    if grep -qF "$HARDEN_CANARY_PHONE" "$harden_gate_out"; then
+      harden_gate_ok=0
+      echo "gate read leaked the raw canary phone" >&2
+    fi
+    if [ "$harden_gate_ok" = "1" ]; then
+      echo "gate canary: sensitive_read returned only EMAIL_/PHONE_ tokens (no raw canary)"
+      for harden_gate_case in "/sensitive/link.log:symlink inside /sensitive" \
+        "/sensitive/escape.log:symlink escaping /sensitive" \
+        "/sensitive/blob.bin:binary file"; do
+        harden_gate_path="${harden_gate_case%%:*}"
+        harden_gate_label="${harden_gate_case#*:}"
+        harden_gate_out="$HARDEN_SCRATCH/gate-refuse.out"
+        if harden_gate_run refuse "$harden_gate_path" >"$harden_gate_out" 2>&1 &&
+          grep -q '^REFUSED:' "$harden_gate_out"; then
+          echo "gate canary: $harden_gate_label refused"
+        else
+          harden_gate_ok=0
+          echo "gate did not refuse $harden_gate_label ($harden_gate_path):" >&2
+          sed -n '1,20p' "$harden_gate_out" >&2 || true
+        fi
+      done
+    fi
+  elif [ "$harden_gate_iface" = "1" ]; then
+    # Interface mismatch: gate.ts no longer exports the pipeline this probe
+    # calls. Do not pretend the gate was exercised.
+    HARDEN_CONDITIONAL=1
+    echo "hardened verify: CONDITIONAL — sensitive-gate gate.ts no longer exports gateConfig/resolveSensitiveTarget/renderSensitiveTarget; update scripts/verify-stack.sh" >&2
+  fi
+  if [ "$harden_gate_ok" != "1" ] && [ "$HARDEN_CONDITIONAL" != "1" ]; then
+    echo "gate canary probe failed" >&2
+    exit 1
+  fi
+
+  # 9. Managed-plugin probe. The entrypoint re-registers the PII plugin in the
   # USER config on every start, which would make "the plugin survives" trivial.
   # So: remove the user-layer entry, reload the RUNNING server (POST
   # /api/location/reload, the pinned build's config-reload route), then prove
   # the plugin is still registered in the effective plugin list — i.e. the
-  # managed layer in /etc/opencode supplied it. The user file is restored
-  # afterwards, because later sections assert the entrypoint's registration.
+  # managed layer in /etc/opencode supplied it. The same GET /api/plugin must
+  # also show the sensitive-gate plugin ACTIVE: it has no user-layer entry and
+  # no heartbeat, so this response is the only non-e2e proof it loaded. The user
+  # file is restored afterwards, because later sections assert the entrypoint's
+  # registration.
   harden_user_cfg="$HARDEN_SCRATCH/opencode-user.json"
   compose exec -T --user harness "$SERVICE" cat /home/harness/.config/opencode/opencode.json \
     >"$harden_user_cfg" || {
@@ -1188,9 +1426,12 @@ HARDEN_PLUGIN_STRIP
   harden_plugin_ok=0
   harden_beat_ok=0
   harden_beat_probed=0
+  harden_plug_gate_probed=0
+  harden_plug_gate_ok=0
   harden_try=0
   while [ "$harden_try" -lt 30 ]; do
     if harden_plugins="$(opencode_api GET /api/plugin 2>/dev/null)" && [ -n "$harden_plugins" ]; then
+      harden_plug_gate_probed=1
       if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
         [ .data[]
           | select(((.source.target // .source.path // "") | (. == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/"))))
@@ -1198,6 +1439,16 @@ HARDEN_PLUGIN_STRIP
         | (($p | length) > 0) and ($p | all(.state.status == "active"))
       ' >/dev/null 2>&1; then
         harden_plugin_ok=1
+      fi
+      if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
+        [ .data[]
+          | select(((.source.target // .source.path // "") | (. == "/opt/harness/sensitive-gate" or startswith("/opt/harness/sensitive-gate/"))))
+        ] as $g
+        | (($g | length) > 0) and ($g | all(.state.status == "active"))
+      ' >/dev/null 2>&1; then
+        harden_plug_gate_ok=1
+      fi
+      if [ "$harden_plugin_ok" = "1" ]; then
         break
       fi
     fi
@@ -1250,9 +1501,21 @@ HARDEN_BEAT_PROBE
   if [ "$harden_beat_probed" = "1" ] && [ "$harden_beat_ok" != "1" ]; then
     echo "warning: PII heartbeat did not refresh after the config reload; residual: a fresh heartbeat needs a plugin hook init, which a reload may not perform for an unconfigured plugin instance" >&2
   fi
+  # The gate plugin is the ONLY sanctioned /sensitive channel (builtin
+  # read/grep/glob are denied). A missing gate is fail-closed and does not weaken
+  # containment, but sessions cannot read sensitive data at all, so it is a
+  # failed deployment rather than a silent degradation.
+  if [ "$harden_plug_gate_probed" = "1" ] && [ "$harden_plug_gate_ok" != "1" ]; then
+    echo "the sensitive gate plugin failed to load (GET /api/plugin: no active /opt/harness/sensitive-gate entry); containment is unaffected (builtin read/grep/glob stay denied, fail-closed) but the only sanctioned /sensitive channel is absent and sessions cannot read sensitive data" >&2
+    exit 1
+  fi
+  if [ "$harden_plug_gate_probed" != "1" ]; then
+    HARDEN_CONDITIONAL=1
+    echo "warning: sensitive-gate load unverified (GET /api/plugin did not answer); the gate self-test and canary probes still cover its pipeline" >&2
+  fi
   echo "user-layer opencode.json restored after the managed-plugin probe"
 
-  # 8. Everyday isolation, statically: the everyday contract must not know the
+  # 10. Everyday isolation, statically: the everyday contract must not know the
   # hardened variables, so a harden boot can never leak into it.
   if grep -qE 'HARNESS_PROFILE|HARNESS_SENSITIVE_DIR' docker-compose.pii.yml; then
     echo "docker-compose.pii.yml references the hardened profile (HARNESS_PROFILE/HARNESS_SENSITIVE_DIR); the everyday contract must stay untouched" >&2
@@ -1260,12 +1523,326 @@ HARDEN_BEAT_PROBE
   fi
   echo "everyday example carries no hardened-profile variables"
 
-  # The core lockout (a /sensitive the harness user cannot read) stays unproven
-  # without a root-owned 0700 dir. Say so and refuse to look green: the flag
-  # keeps the summary line below, the exit status does not.
+  # 11. Session canary e2e (opt-in: HARNESS_VERIFY_PII_E2E=1). A real OpenCode
+  # session is driven against a canned OpenAI-compatible recorder bound to
+  # 127.0.0.1 in the container, so no external model or network is involved. The
+  # session is told to read /sensitive/canary.log through the gate; the recorder
+  # captures the provider request bodies. Assertions: (a) the provider body
+  # carries the EMAIL_/PHONE_ tokens and not the raw values, (b) the raw values
+  # are absent from the persisted session store under $HOME, (c) the session
+  # transcript carries the token forms. The everyday e2e
+  # (pii_e2e_stub_provider) is untouched: this block never runs without both
+  # --profile harden and the opt-in.
+  if [ "${HARNESS_VERIFY_PII_E2E:-0}" != "1" ]; then
+    HARDEN_E2E_SKIPPED=1
+    echo "warning: hardened gate session e2e skipped (set HARNESS_VERIFY_PII_E2E=1 to prove the provider-body/transcript canary end to end)" >&2
+  else
+    harden_e2e_dir=/tmp/harden-e2e
+    harden_e2e_port="${HARNESS_PII_E2E_PORT:-8788}"
+    harden_e2e_ok=1
+    compose exec -T --user harness "$SERVICE" sh -c "rm -rf $harden_e2e_dir && mkdir -p $harden_e2e_dir" || {
+      echo "cannot prepare the e2e scratch dir in the container" >&2
+      exit 1
+    }
+    if ! compose exec -T --user harness "$SERVICE" sh -c "cat > $harden_e2e_dir/recorder.mjs" <<'HARDEN_E2E_RECORDER'
+import http from "node:http"
+import fs from "node:fs"
+
+const PORT = Number(process.env.PII_E2E_PORT || 8788)
+const DIR = process.env.PII_E2E_DIR || "/tmp/harden-e2e"
+const CANARY_PATH = process.env.PII_E2E_CANARY_PATH || "/sensitive/canary.log"
+const LOG = DIR + "/requests.jsonl"
+const MODEL = "stub"
+const ARGS = JSON.stringify({ path: CANARY_PATH })
+
+function base(extra) {
+  return {
+    id: "chatcmpl-stub",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: MODEL,
+    ...extra,
+  }
+}
+
+function toolCall() {
+  return base({
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: "call_1",
+          type: "function",
+          function: { name: "sensitive_read", arguments: ARGS },
+        }],
+      },
+      finish_reason: "tool_calls",
+    }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  })
+}
+
+function final(text) {
+  return base({
+    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  })
+}
+
+function sse(res, payload) {
+  res.write("data: " + JSON.stringify(payload) + "\n\n")
+}
+
+function streamToolCall(res) {
+  sse(res, {
+    id: "chatcmpl-stub",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: MODEL,
+    choices: [{
+      index: 0,
+      delta: {
+        role: "assistant",
+        tool_calls: [{
+          index: 0,
+          id: "call_1",
+          type: "function",
+          function: { name: "sensitive_read", arguments: ARGS },
+        }],
+      },
+      finish_reason: null,
+    }],
+  })
+  sse(res, {
+    id: "chatcmpl-stub",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: MODEL,
+    choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+  })
+  res.write("data: [DONE]\n\n")
+}
+
+function streamFinal(res, text) {
+  sse(res, {
+    id: "chatcmpl-stub",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: MODEL,
+    choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+  })
+  sse(res, {
+    id: "chatcmpl-stub",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: MODEL,
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+  })
+  res.write("data: [DONE]\n\n")
+}
+
+const server = http.createServer((req, res) => {
+  let raw = ""
+  req.setEncoding("utf8")
+  req.on("data", (chunk) => { raw += chunk })
+  req.on("end", () => {
+    if (req.method === "GET" && req.url.endsWith("/models")) {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ object: "list", data: [{ id: MODEL, object: "model" }] }))
+      return
+    }
+    if (req.method !== "POST") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    let body = {}
+    try { body = JSON.parse(raw) } catch {}
+    fs.appendFileSync(LOG, JSON.stringify({ path: req.url, body }) + "\n")
+    const afterTool = Array.isArray(body.messages) && body.messages.some((m) => m && m.role === "tool")
+    const text = afterTool ? "canary handled" : ""
+    if (body.stream) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+      if (afterTool) streamFinal(res, text)
+      else streamToolCall(res)
+      res.end()
+      return
+    }
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify(afterTool ? final(text) : toolCall()))
+  })
+})
+server.listen(PORT, "127.0.0.1")
+HARDEN_E2E_RECORDER
+    then
+      echo "cannot install the e2e recorder in the container" >&2
+      exit 1
+    fi
+    compose exec -T -d -e PII_E2E_PORT="$harden_e2e_port" -e PII_E2E_DIR="$harden_e2e_dir" \
+      --user harness "$SERVICE" node "$harden_e2e_dir/recorder.mjs" >/dev/null || {
+      echo "cannot start the e2e recorder in the container" >&2
+      exit 1
+    }
+    harden_e2e_try=0
+    harden_e2e_up=0
+    while [ "$harden_e2e_try" -lt 20 ]; do
+      if compose exec -T -e PII_E2E_PORT="$harden_e2e_port" --user harness "$SERVICE" \
+        node -e 'fetch("http://127.0.0.1:"+process.env.PII_E2E_PORT+"/v1/models").then(function(r){process.exit(r.ok?0:1)}).catch(function(){process.exit(1)})' \
+        2>/dev/null; then
+        harden_e2e_up=1
+        break
+      fi
+      harden_e2e_try=$((harden_e2e_try + 1))
+      sleep 1
+    done
+    if [ "$harden_e2e_up" != "1" ]; then
+      echo "e2e recorder did not answer on 127.0.0.1:$harden_e2e_port" >&2
+      compose exec -T --user harness "$SERVICE" rm -rf "$harden_e2e_dir" 2>/dev/null || true
+      exit 1
+    fi
+
+    # Route a throwaway provider at the recorder, then reload the running server.
+    compose exec -T --user harness "$SERVICE" cat /home/harness/.config/opencode/opencode.json 2>/dev/null \
+      >"$HARDEN_SCRATCH/opencode-user-e2e.json" || true
+    if ! compose exec -T -e PII_E2E_PORT="$harden_e2e_port" --user harness "$SERVICE" sh -s <<'HARDEN_E2E_PROVIDER'
+set -eu
+cfg="$HOME/.config/opencode/opencode.json"
+jq --arg base "http://127.0.0.1:${PII_E2E_PORT}/v1" '
+  .providers = ((.providers // {}) + {
+    "pii-e2e": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": $base },
+      "models": { "stub": { "name": "stub", "capabilities": { "tools": true } } }
+    }
+  })
+' "$cfg" >"$cfg.e2e.tmp"
+mv "$cfg.e2e.tmp" "$cfg"
+HARDEN_E2E_PROVIDER
+    then
+      echo "cannot add the e2e provider to the user config" >&2
+      compose exec -T --user harness "$SERVICE" rm -rf "$harden_e2e_dir" 2>/dev/null || true
+      exit 1
+    fi
+    opencode_api POST /api/location/reload >/dev/null 2>&1 || true
+    sleep 2
+
+    harden_e2e_sess="$(opencode_api POST /api/session \
+      '{"model":{"id":"stub","providerID":"pii-e2e"},"location":{"directory":"/workspace"}}' 2>/dev/null || true)"
+    harden_e2e_sid="$(printf '%s' "$harden_e2e_sess" | compose exec -T --user harness "$SERVICE" \
+      jq -r '.data.id // empty' 2>/dev/null || true)"
+    if [ -z "$harden_e2e_sid" ]; then
+      harden_e2e_ok=0
+      echo "e2e: cannot create a session for the gate canary (GET /api/session response: ${harden_e2e_sess:-empty})" >&2
+    else
+      opencode_api POST "/api/session/$harden_e2e_sid/prompt" \
+        '{"text":"Use the sensitive_read tool with path /sensitive/canary.log, then report the result."}' \
+        >/dev/null 2>&1 || true
+      sleep 2
+      harden_e2e_try=0
+      while [ "$harden_e2e_try" -lt 30 ]; do
+        if opencode_api POST "/api/experimental/session/$harden_e2e_sid/wait" >/dev/null 2>&1; then
+          break
+        fi
+        harden_e2e_try=$((harden_e2e_try + 1))
+        sleep 2
+      done
+
+      # (c) transcript carries the token forms.
+      harden_e2e_msgs="$(opencode_api GET "/api/session/$harden_e2e_sid/message" 2>/dev/null || true)"
+      if ! printf '%s' "$harden_e2e_msgs" | grep -Eq 'EMAIL_[0-9A-F]{12}'; then
+        harden_e2e_ok=0
+        echo "e2e: session transcript carries no EMAIL_ token (the gate tool was not used or the session did not complete)" >&2
+      fi
+      if ! printf '%s' "$harden_e2e_msgs" | grep -Eq 'PHONE_[0-9A-F]{12}'; then
+        harden_e2e_ok=0
+        echo "e2e: session transcript carries no PHONE_ token" >&2
+      fi
+      if printf '%s' "$harden_e2e_msgs" | grep -qF "$HARDEN_CANARY_EMAIL"; then
+        harden_e2e_ok=0
+        echo "e2e: session transcript leaked the raw canary email" >&2
+      fi
+      if printf '%s' "$harden_e2e_msgs" | grep -qF "$HARDEN_CANARY_PHONE"; then
+        harden_e2e_ok=0
+        echo "e2e: session transcript leaked the raw canary phone" >&2
+      fi
+
+      # (a) provider body carries the tokens, not the raw values.
+      if compose exec -T -e CANARY="$HARDEN_CANARY_EMAIL" -e CANARY_PHONE="$HARDEN_CANARY_PHONE" \
+        --user harness "$SERVICE" sh -s <<'HARDEN_E2E_PROVIDER_BODY'
+set -eu
+log=/tmp/harden-e2e/requests.jsonl
+test -s "$log"
+grep -Eq 'EMAIL_[0-9A-F]{12}' "$log"
+grep -Eq 'PHONE_[0-9A-F]{12}' "$log"
+if grep -qF "$CANARY" "$log"; then
+  echo "provider body leaked the raw canary email" >&2
+  exit 1
+fi
+if grep -qF "$CANARY_PHONE" "$log"; then
+  echo "provider body leaked the raw canary phone" >&2
+  exit 1
+fi
+HARDEN_E2E_PROVIDER_BODY
+      then
+        :
+      else
+        harden_e2e_ok=0
+        echo "e2e: provider body assertions failed (missing EMAIL_/PHONE_ token or a raw canary leaked)" >&2
+      fi
+
+      # (b) the raw canary values are absent from the persisted session store.
+      if ! compose exec -T -e CANARY="$HARDEN_CANARY_EMAIL" -e CANARY_PHONE="$HARDEN_CANARY_PHONE" \
+        --user harness "$SERVICE" sh -s <<'HARDEN_E2E_TRANSCRIPT'
+set -eu
+# -a: the session DB is binary; grep must not skip it.
+if grep -ral -- "$CANARY" "$HOME" 2>/dev/null | grep -q .; then
+  echo "raw canary email found in the persisted session store" >&2
+  exit 1
+fi
+if grep -ral -- "$CANARY_PHONE" "$HOME" 2>/dev/null | grep -q .; then
+  echo "raw canary phone found in the persisted session store" >&2
+  exit 1
+fi
+HARDEN_E2E_TRANSCRIPT
+      then
+        harden_e2e_ok=0
+        echo "e2e: a raw canary value leaked into the session store under \$HOME" >&2
+      fi
+    fi
+
+    # Restore the user config and stop the recorder regardless of the result.
+    if [ -s "$HARDEN_SCRATCH/opencode-user-e2e.json" ]; then
+      compose exec -T --user harness "$SERVICE" sh -c 'cat > "$HOME/.config/opencode/opencode.json"' \
+        <"$HARDEN_SCRATCH/opencode-user-e2e.json" || true
+      opencode_api POST /api/location/reload >/dev/null 2>&1 || true
+    else
+      # No backup: at least remove the throwaway provider so later boots are clean.
+      compose exec -T --user harness "$SERVICE" sh -c '
+        cfg="$HOME/.config/opencode/opencode.json"
+        test -f "$cfg" || exit 0
+        jq "del(.providers[\"pii-e2e\"])" "$cfg" >"$cfg.clean.tmp" && mv "$cfg.clean.tmp" "$cfg"
+      ' 2>/dev/null || true
+    fi
+    compose exec -T --user harness "$SERVICE" sh -c \
+      'pkill -f "harden-e2e/recorder.mjs" 2>/dev/null || true' || true
+    compose exec -T --user harness "$SERVICE" sh -c "rm -rf $harden_e2e_dir" 2>/dev/null || true
+    if [ "$harden_e2e_ok" = "1" ]; then
+      echo "harden e2e: session read /sensitive/canary.log through the gate; provider body and transcript carry EMAIL_/PHONE_ tokens only, raw values absent from the session store"
+    else
+      echo "harden e2e: session canary assertions failed" >&2
+      exit 1
+    fi
+  fi
+
+  # The gate canary probe (8) and the ownership/mode probe (5) are what prove the
+  # /sensitive contract; without a root-owned 0755 dir it stays unproven. Say so
+  # and refuse to look green: the flag keeps the summary line below, the exit
+  # status does not.
   if [ "$SENSITIVE_PERMS_OK" != "1" ]; then
     HARDEN_CONDITIONAL=1
-    echo "hardened verify: CONDITIONAL — sensitive-dir ownership unverified (need root or passwordless sudo); refusing to report PASS" >&2
+    echo "hardened verify: CONDITIONAL — sensitive-dir ownership/mode unverified (need root or passwordless sudo); refusing to report PASS" >&2
   fi
 fi
 
@@ -1473,6 +2050,13 @@ else
   echo
   echo "ALL CHECKS PASSED"
   echo "Open the UI on the port from HARNESS_PORT in .env and sign in with OPENCHAMBER_UI_PASSWORD."
+fi
+
+# Visible in the summary on purpose: a hardened run without the opt-in e2e has
+# NOT proven the provider-body/transcript canary end to end. CI that greps for
+# PASS must also see this line.
+if [ "$HARDEN_E2E_SKIPPED" = "1" ]; then
+  echo "hardened gate session e2e: SKIPPED (HARNESS_VERIFY_PII_E2E!=1; provider-body/transcript canary not proven)"
 fi
 
 # A CONDITIONAL hardened run must never look green: the summary above still

@@ -1,0 +1,26 @@
+{
+  "name": "harness-sensitive-gate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode Effect plugin: the only sanctioned channel to /sensitive — realpath/symlink-gated read and ripgrep search whose output is redacted by the pii-plugin engine.",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./gate": "./gate.ts"
+  },
+  "files": [
+    "index.ts",
+    "gate.ts",
+    "self-test.ts",
+    "package.json",
+    "README.md"
+  ],
+  "scripts": {
+    "check": "bun build ./index.ts --external effect --external @opencode/* --outfile /dev/null",
+    "self-test": "bun run ./self-test.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

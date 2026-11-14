@@ -44,13 +44,20 @@ log() { printf '[harness] %s\n' "$*"; }
 #
 # Semantics:
 #   * tool.use resources are matched as `${permission-action}:${resource}`.
-#     The read tool asserts action "read" with a location-relative path for
-#     internal targets (e.g. "src/foo.ts"); edit and write both assert action
-#     "edit". `read:*`/`edit:*` are safe only because (a) the deny-catch-all
-#     kills every other action, including `external_directory` (any path
-#     outside the session location), and (b) the hardened profile also
-#     requires /sensitive to be root:root 0700, so even a symlink-following
-#     read fails with EACCES (lexical path resolution cannot see symlinks).
+#     The builtin read/grep/glob tools are DENIED (no allow follows the
+#     catch-all): they are raw-read primitives whose lexical path resolution
+#     cannot see symlinks, so a /workspace symlink -> /sensitive would be
+#     followed once /sensitive is readable by the container user. The gate
+#     tools `sensitive_read`/`sensitive_search` (seed/sensitive-gate) are the
+#     only sanctioned channel: they assert their own action names and enforce
+#     realpath + lstat symlink refusal in-process. `edit:*` stays allowed:
+#     edit also resolves lexically, but its writes fail on the :ro mount and it
+#     returns only success/count to the model (accepted residuals are
+#     documented in docker-compose.harden.yml).
+#   * No `external_directory` statement anywhere, allow or deny. The gate
+#     tools assert `sensitive_read`/`sensitive_search`; allowing
+#     external_directory would auto-approve every allowed file tool directly
+#     into /sensitive and bypass the gate.
 #   * `permissions` is the catalog/UX channel (Tool.snapshot hides a tool when
 #     its last matching rule is `*` + deny); the `policies` hook is the real
 #     ceiling and can only deny.
@@ -97,11 +104,11 @@ managed_real_plugin() {
 }
 
 # Hardened profile: refuse the root escape hatch. Root trivially reads the
-# 0700 /sensitive tree, so PUID=0 would defeat the profile. Everyday boots keep
-# the escape hatch untouched.
+# /sensitive tree and would run the gate tools with root reach, so PUID=0 would
+# defeat the profile. Everyday boots keep the escape hatch untouched.
 harden_guard_uid() {
   if [ "${HARNESS_PROFILE:-}" = "harden" ] && [ "${PUID:-1000}" = "0" ]; then
-    log "hardened: PUID=0 is not allowed (root bypasses the 0700 /sensitive guard); refusing to start"
+    log "hardened: PUID=0 is not allowed (root bypasses the /sensitive gate); refusing to start"
     exit 1
   fi
   return 0
@@ -134,7 +141,10 @@ managed_policy_main() {
   fi
 
   # Every plugin target the baked seed registers (string or {package:...}
-  # entries), plus the PII plugin which the hardened profile always loads.
+  # entries), plus the PII plugin and the sensitive gate, which the hardened
+  # profile always loads. The gate is registered HERE, in the managed layer
+  # only: a user-layer write would persist in the bind-mounted home and leak
+  # the gate into a later everyday boot of the same home.
   _mp_targets="$(jq -r '
       [(.plugins // []), (.plugin // [])]
       | map(if type == "array" then . else [.] end)
@@ -193,19 +203,19 @@ managed_policy_main() {
   if ! jq -n --argjson plugins "$_mp_plugins_json" --argjson match "$_mp_match_json" \
        --arg cfg "$_mp_cfg_dir" '{
         "$schema": "https://opencode.ai/config.json",
-        plugins: $plugins,
+        plugins: (($plugins + ["/opt/harness/sensitive-gate"]) | unique),
         policies: [
           {"action": "tool.use", "resource": "*", "effect": "deny"},
-          {"action": "tool.use", "resource": "read:*", "effect": "allow"},
           {"action": "tool.use", "resource": "edit:*", "effect": "allow"},
           {"action": "tool.use", "resource": "question:*", "effect": "allow"},
           {"action": "tool.use", "resource": "todowrite:*", "effect": "allow"},
           {"action": "tool.use", "resource": "subagent:*", "effect": "allow"},
-          {"action": "tool.use", "resource": "grep:*", "effect": "allow"},
-          {"action": "tool.use", "resource": "glob:*", "effect": "allow"},
           {"action": "tool.use", "resource": "skill:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "sensitive_read:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "sensitive_search:*", "effect": "allow"},
           {"action": "plugin.use", "resource": "*", "effect": "deny"},
           ($match[] | {"action": "plugin.use", "resource": ., "effect": "allow"}),
+          {"action": "plugin.use", "resource": "/opt/harness/sensitive-gate", "effect": "allow"},
           {"action": "plugin.use", "resource": ($cfg + "/plugins/*"), "effect": "allow"},
           {"action": "plugin.use", "resource": ($cfg + "/plugin/*"), "effect": "allow"},
           {"action": "mcp.use", "resource": "*", "effect": "deny"},
@@ -213,13 +223,12 @@ managed_policy_main() {
         ],
         permissions: [
           {"action": "*", "resource": "*", "effect": "deny"},
-          {"action": "read", "resource": "*", "effect": "allow"},
           {"action": "edit", "resource": "*", "effect": "allow"},
           {"action": "question", "resource": "*", "effect": "allow"},
           {"action": "todowrite", "resource": "*", "effect": "allow"},
           {"action": "subagent", "resource": "*", "effect": "allow"},
-          {"action": "grep", "resource": "*", "effect": "allow"},
-          {"action": "glob", "resource": "*", "effect": "allow"},
+          {"action": "sensitive_read", "resource": "*", "effect": "allow"},
+          {"action": "sensitive_search", "resource": "*", "effect": "allow"},
           {"action": "skill", "resource": "*", "effect": "allow"}
         ]
       }' >"$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null; then

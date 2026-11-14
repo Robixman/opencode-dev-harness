@@ -184,6 +184,10 @@ COPY --chown=harness:harness extensions/preset-switcher /opt/harness/extensions/
 COPY --chown=harness:harness extensions/pii-restore /opt/harness/extensions/pii-restore
 COPY --chown=harness:harness extensions/pii-audit /opt/harness/extensions/pii-audit
 COPY --chown=harness:harness seed/pii-plugin /opt/harness/pii-plugin
+# Sensitive-data gate: registers sensitive_read/sensitive_search and is loaded
+# ONLY through the managed policy (never a user-layer write, which would leak
+# into an everyday boot of the same bind-mounted home).
+COPY --chown=harness:harness seed/sensitive-gate /opt/harness/sensitive-gate
 
 # OPENCODE_CONFIG_DIR is intentionally not set: OpenCode would treat it as an
 # extra config directory on top of ~/.config/opencode. That path is the global

@@ -2,7 +2,8 @@
 # sensitive data. It runs the same image recipe as the everyday stack
 # (docker-compose.pii.yml) — the profile is runtime-gated, not baked — but with
 # a managed policy, an enforce-only PII mode, a distinct state dir and a
-# read-only /sensitive mount the agent is locked out of.
+# read-only /sensitive mount the agent can only reach through the gate tools
+# (sensitive_read/sensitive_search); builtin read/grep/glob are denied.
 #
 # The everyday stack must stay untouched: keep using docker-compose.pii.yml (or
 # your local docker-compose.yml) for it. Each Compose project gets its own
@@ -11,11 +12,24 @@
 # the host.
 #
 # HOST PERMISSION REQUIREMENT — the sensitive source directory MUST be owned by
-# root and unreadable by the harness user, because the ro bind mount preserves
-# host ownership:
-#   sudo chown root:root <dir> && sudo chmod 700 <dir>
-# Point HARNESS_SENSITIVE_DIR at it in .env.harden. With a non-root owner the
-# container user (PUID) keeps read access and the agent lockout is meaningless.
+# root and READABLE (not writable) by the harness user, because the ro bind
+# mount preserves host ownership and the in-process gate tools
+# (sensitive_read/sensitive_search) run as that user:
+#   sudo chown root:root <dir> && sudo chmod 755 <dir>
+# (750 with group = PGID is tighter; 755 is the simple case.) The :ro mount
+# blocks writes. A writable or non-root-owned dir weakens the model: the agent
+# could rewrite the source or own it.
+# Point HARNESS_SENSITIVE_DIR at it in .env.harden.
+#
+# Builtin read/grep/glob are DENIED in the hardened profile: they are raw-read
+# primitives whose lexical path resolution cannot see symlinks (a /workspace
+# symlink -> /sensitive would be followed). The gate tools enforce realpath +
+# lstat symlink refusal in-process and are the only sanctioned channel.
+#
+# Accepted residuals: the `edit` tool still follows symlinks lexically, so raw
+# edit diffs land in the transcript DB by design — writes are blocked by :ro
+# and edit returns only success/count to the model; and OpenChamber's guest
+# surfaces can inline files by absolute path (UI-authenticated boundary).
 #
 # Deploy (the hardened stack must read ITS OWN env file, never the everyday
 # .env — compose would otherwise silently pick up everyday pins/secrets):
@@ -149,9 +163,10 @@ services:
       - ${HARNESS_DATA_DIR:-./data/home-h}:/home/harness
       # The code you work on. Point HARNESS_WORKSPACE anywhere on the host.
       - ${HARNESS_WORKSPACE:-./workspace}:/workspace
-      # Sensitive source, read-only. The host dir MUST be root:root 0700 (see
-      # the header): the ro mount preserves host ownership, and any other owner
-      # leaves the container user able to read it.
+      # Sensitive source, read-only. The host dir MUST be root:root and
+      # readable by the container user, 755 (or 750 with group = PGID): see the
+      # header. The gate tools run in-process as that user; builtin
+      # read/grep/glob are denied by the managed policy.
       - "${HARNESS_SENSITIVE_DIR:?Set HARNESS_SENSITIVE_DIR in .env.harden}:/sensitive:ro"
       # No dev live-mounts here (no ./extensions/*, no ./seed/pii-plugin).
       # Image-only, like deploy/: an agent-editable user config must not be able
