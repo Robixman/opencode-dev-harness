@@ -1040,6 +1040,24 @@ if [ "$PROFILE" = "harden" ]; then
   fi
   echo "everyday compose carries no sql-gate service"
 
+  # 1d. The release path must build every image the hardened profile can use.
+  # A service added to the compose file but not to build-images.sh silently
+  # breaks any deploy from prebuilt images (docker save | docker load hosts),
+  # while local `docker compose build` keeps working — exactly how a release
+  # gap stays invisible until someone ships.
+  harden_missing_dockerfile=""
+  for harden_df in $(printf '%s\n' "$harden_static" | sed -n 's/^ *dockerfile: *//p' | sort -u); do
+    case "$harden_df" in
+      /*) ;; # absolute paths are out of this repo's release scope
+      *) grep -qF "$harden_df" scripts/build-images.sh || harden_missing_dockerfile="$harden_missing_dockerfile $harden_df" ;;
+    esac
+  done
+  [ -z "$harden_missing_dockerfile" ] || {
+    echo "scripts/build-images.sh does not build:$harden_missing_dockerfile — the release path misses an image the hardened profile needs" >&2
+    exit 1
+  }
+  echo "build-images.sh builds every hardened compose image (release path in sync)"
+
   # 2. The running container received that profile, and NOT the everyday values.
   # Compose reads ./.env unless --env-file is given, so without .env.harden the
   # everyday preset pin can leak in: assert the hardened pin and a token key that

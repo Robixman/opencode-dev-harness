@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build the two production images (harness + Presidio sidecar) and optionally
-# push them to a registry.
+# Build the three production images (harness + Presidio sidecar + SQL gate)
+# and optionally push them to a registry.
 #
 # Usage: ./scripts/build-images.sh [version] [--push] [--platforms LIST]
 #   version            image tag, default: contents of VERSION
-#   --push             push both images after building
+#   --push             push all images after building
 #   --platforms LIST   buildx platforms, e.g. linux/amd64,linux/arm64
 #                      (default: the build host's platform; --push requires
 #                      a registry prefix, see REGISTRY below)
@@ -13,7 +13,9 @@
 # Registry prefix comes from REGISTRY (e.g. ghcr.io/you), so images become
 #   ${REGISTRY:-}/ai-harness:<version>
 #   ${REGISTRY:-}/ai-harness-pii-analyzer:<version>
-# Use the same references in deploy/.env (HARNESS_IMAGE / HARNESS_PII_IMAGE).
+#   ${REGISTRY:-}/ai-harness-sql-gate:<version>
+# Use the same references in deploy/.env (HARNESS_IMAGE / HARNESS_PII_IMAGE)
+# and in .env.harden (HARNESS_IMAGE_TAG).
 #
 # Build args are read from the environment, or from .env in the repo root
 # (sourced below if present), exactly like Compose:
@@ -123,6 +125,7 @@ fi
 
 HARNESS_REF="${prefix}ai-harness:${TAG}"
 ANALYZER_REF="${prefix}ai-harness-pii-analyzer:${TAG}"
+SQLGATE_REF="${prefix}ai-harness-sql-gate:${TAG}"
 
 if [ "$PUSH" = "1" ] && [ -z "$REGISTRY" ]; then
   echo "build-images.sh: --push requires REGISTRY (e.g. REGISTRY=ghcr.io/you)" >&2
@@ -158,6 +161,13 @@ if [ -n "${BUILD_PRESIDIO_REF:-}" ]; then
   analyzer_args="--build-arg BUILD_PRESIDIO_REF=${BUILD_PRESIDIO_REF}"
 fi
 
+# Only the pins the sql-gate Dockerfile declares; passing the harness pins
+# would only produce "invalid build-arg" warnings there.
+sqlgate_args=""
+if [ -n "${BUILD_BUN_VERSION:-}" ]; then
+  sqlgate_args="--build-arg BUILD_BUN_VERSION=${BUILD_BUN_VERSION}"
+fi
+
 push_flag=""
 if [ "$PUSH" = "1" ]; then
   push_flag="--push"
@@ -184,15 +194,26 @@ $builder build $NO_CACHE $platform_flag $push_flag \
   -t "$ANALYZER_REF" \
   -f docker/pii-analyzer.Dockerfile .
 
+echo "== building ${SQLGATE_REF}"
+# shellcheck disable=SC2086
+$builder build $NO_CACHE $platform_flag $push_flag \
+  $sqlgate_args \
+  -t "$SQLGATE_REF" \
+  -f docker/sql-gate/Dockerfile .
+
 echo ""
 echo "images:"
 echo "  $HARNESS_REF"
 echo "  $ANALYZER_REF"
+echo "  $SQLGATE_REF"
 if [ "$PUSH" = "0" ]; then
   echo ""
   echo "Deploy from deploy/: set in .env"
   echo "  HARNESS_IMAGE=$HARNESS_REF"
   echo "  HARNESS_PII_IMAGE=$ANALYZER_REF"
+  echo "For the hardened profile set in .env.harden (the gate image name is"
+  echo "fixed in docker-compose.harden.yml, only the tag is configurable):"
+  echo "  HARNESS_IMAGE_TAG=$TAG"
   echo "and copy the images to the target host (docker save | docker load) if it"
   echo "has no registry access."
 fi
