@@ -401,6 +401,22 @@ it asserts the plugin is absent from the config and the readiness marker says
 copy, set `HARNESS_PII_MODE=enforce` plus key material in `.env`, and
 `docker compose up -d --build`.
 
+### Hardened PII deploy profile
+
+For sessions that work **only** on sensitive data there is a separate profile:
+`docker-compose.harden.yml` with `.env.harden.example`. It runs the same image,
+runtime-gated by `HARNESS_PROFILE=harden`, and adds a root-owned managed
+OpenCode policy: builtin `read`/`grep`/`glob`/`shell`/`webfetch`/`websearch`,
+MCP and Code Mode are denied, and the only channels are `sensitive_read` /
+`sensitive_search`, the `sqlgate` sidecar and a `ls`/`git status`-only
+`sensitive_shell`. Gate output is redacted deterministically before the model
+or persistence sees it; gate tokens are intentionally not restorable.
+
+- Deploy: `docker compose --env-file .env.harden -f docker-compose.harden.yml up -d --build` — never without `--env-file` (Compose would read the everyday `.env`).
+- Host setup, guarantees, residuals, sql-gate database roles and verification: [`deploy/harden.md`](deploy/harden.md).
+- `./scripts/verify-stack.sh --profile harden` proves the profile in isolation.
+- The everyday stack is unchanged: separate project, env file, state dir and port (`3001`).
+
 ## Troubleshooting
 
 | Symptom | Fix |

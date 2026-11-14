@@ -36,10 +36,9 @@
 #   cp .env.harden.example .env.harden   # then edit
 #   docker compose --env-file .env.harden -f docker-compose.harden.yml up -d --build
 #
-# A sql-gate service lands in this file in a later phase (P2). Do not add a stub
-# for it yet.
-#   cp .env.harden.example .env.harden   # then fill in the secrets
-#   docker compose -f docker-compose.harden.yml up -d --build
+# P2 (plan R6): this file now also defines the `sql-gate` service. It is the
+# only container that ever holds database credentials; the harness gets an
+# alias allowlist and a URL, never a DSN. See the sql-gate block below.
 
 name: ${HARNESS_PROJECT_NAME:-ai-harness-harden}
 
@@ -151,6 +150,18 @@ services:
       HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
       # 0 keeps the second-chance layer strict; 1 lets a degraded pass through.
       HARNESS_PII_DEGRADE_SECOND_CHANCE: ${HARNESS_PII_DEGRADE_SECOND_CHANCE:-0}
+      # SQL gateway (P2, plan R6): the harness knows the URL and the alias
+      # NAMES only. Every DSN stays in the sql-gate service, so a compromised
+      # session can at most query an already-published alias as the read-only
+      # role. Never add SQLGATE_DSNS here.
+      SQLGATE_URL: http://sql-gate:3000
+      # Client deadline for the sqlgate tool; must exceed SQLGATE_TIMEOUT_MS in
+      # the sql-gate service below, or long queries fail on the client first.
+      HARNESS_SQLGATE_TIMEOUT_MS: ${HARNESS_SQLGATE_TIMEOUT_MS:-20000}
+      # Comma-separated aliases for the tool's allowlist UI. The gateway remains
+      # the enforcement point; this list just stops the model asking for an
+      # alias the operator did not publish.
+      SQLGATE_ALIASES: ${SQLGATE_ALIASES:-}
       TZ: ${TZ:-UTC}
       HARNESS_WORKSPACE_DIR: /workspace
       # Optional: address used in pairing links/QR codes when the auto-detected
@@ -248,5 +259,89 @@ services:
     mem_limit: 2g
     mem_reservation: 512m
     pids_limit: 256
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+  # SQL gateway (P2, plan R6). The ONLY container that holds database
+  # credentials: the harness calls POST /query with {alias, sql} and never sees
+  # a DSN. Pseudonyms are minted with the SAME HARNESS_PII_TOKEN_KEY and scope
+  # as the gate tools, so an equal value from a row and from a file yields the
+  # same token.
+  #
+  # ENFORCEMENT: this service is the shape filter, not the authority. The
+  # single-statement lexer + first-keyword check cannot stop a data-modifying
+  # CTE (`WITH x AS (DELETE ...) SELECT`), and they are not meant to. The
+  # read-only ROLE is the real DDL/DML control:
+  #   CREATE ROLE gate_ro LOGIN PASSWORD '<pass>';
+  #   GRANT USAGE ON SCHEMA public TO gate_ro;
+  #   GRANT SELECT ON ALL TABLES IN SCHEMA public TO gate_ro;
+  #   ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO gate_ro;
+  #   ALTER ROLE gate_ro SET statement_timeout = '30s';
+  # (see the SQLGATE section of .env.harden.example).
+  #
+  # No `depends_on`: the gateway boots healthy with no databases configured, so
+  # an unreachable database can never keep the profile from starting. Each alias
+  # refuses closed at query time instead.
+  sql-gate:
+    build:
+      context: .
+      dockerfile: docker/sql-gate/Dockerfile
+      args:
+        BUILD_BUN_VERSION: ${BUILD_BUN_VERSION:-${BUN_VERSION:-1.4.4}}
+    image: ai-harness-sql-gate:${HARNESS_IMAGE_TAG:-0.1.0}
+    container_name: ${HARNESS_SQLGATE_CONTAINER_NAME:-ai-harness-harden-sql-gate}
+    init: true
+    # Internal only, exactly like pii-analyzer: no published port, so neither
+    # the host nor an everyday Compose project can reach it.
+    expose:
+      - "3000"
+    environment:
+      PORT: "3000"
+      # MANDATORY and the same value as the harness service above: the key is
+      # what makes a gate token and a row token identical for one value.
+      HARNESS_PII_TOKEN_KEY: "${HARNESS_PII_TOKEN_KEY:?Set HARNESS_PII_TOKEN_KEY in .env.harden (generate: openssl rand -hex 32). MUST differ from the everyday profile}"
+      # PINNED. Must equal the harness service's HARNESS_PII_SCOPE: a mismatch
+      # silently breaks token correlation (same value, different token).
+      HARNESS_PII_SCOPE: harden
+      # Recognizer sync source; on failure the service falls back to its
+      # embedded patterns and /health reports engine=embedded.
+      HARNESS_PII_ANALYZER_URL: http://pii-analyzer:3000
+      # Same keep-raw IP list as the harness, so a private IP is not tokenized
+      # in a row while it stays raw in a file.
+      HARNESS_PII_IP_ALLOWLIST: ${HARNESS_PII_IP_ALLOWLIST:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,host.docker.internal}
+      # JSON object alias -> postgres:// DSN. Empty/unset is valid: the service
+      # still boots healthy and every alias refuses with SQLGATE_NO_DSN.
+      SQLGATE_DSNS: ${SQLGATE_DSNS:-}
+      SQLGATE_MAX_ROWS: ${SQLGATE_MAX_ROWS:-500}
+      SQLGATE_MAX_BYTES: ${SQLGATE_MAX_BYTES:-262144}
+      SQLGATE_TIMEOUT_MS: ${SQLGATE_TIMEOUT_MS:-15000}
+      SQLGATE_AUDIT_FILE: /app/state/audit.jsonl
+    volumes:
+      # Per-query JSONL audit: alias, statement SHA-256 prefix, row/byte counts
+      # and error class. Never SQL text, never values. The host directory must
+      # exist and be owned by the image user, because Docker creates a missing
+      # bind-mount directory as root:
+      #   mkdir -p data/home-h/sqlgate-audit
+      #   sudo chown 10001:10001 data/home-h/sqlgate-audit
+      - ${HARNESS_DATA_DIR:-./data/home-h}/sqlgate-audit:/app/state
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Row caps apply after the driver materialises rows (documented); these are
+    # the resource bound for that window, matching pii-analyzer's posture.
+    mem_limit: 512m
+    pids_limit: 64
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      # No database is contacted: a healthy listener is enough.
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
     stop_grace_period: 10s

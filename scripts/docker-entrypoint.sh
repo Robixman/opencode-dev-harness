@@ -50,7 +50,12 @@ log() { printf '[harness] %s\n' "$*"; }
 #     followed once /sensitive is readable by the container user. The gate
 #     tools `sensitive_read`/`sensitive_search` (seed/sensitive-gate) are the
 #     only sanctioned channel: they assert their own action names and enforce
-#     realpath + lstat symlink refusal in-process. `edit:*` stays allowed:
+#     realpath + lstat symlink refusal in-process. `sqlgate` (HTTP to the
+#     compose-network SQL service; rows are redacted service-side) and
+#     `sensitive_shell` (argv-allowlisted `ls` / `git status`, output redacted
+#     in-process) are allowed for the same reason: each is its own gate, not a
+#     raw primitive. Builtin `shell` stays DENIED (no shell allow anywhere).
+#     `edit:*` stays allowed:
 #     edit also resolves lexically, but its writes fail on the :ro mount and it
 #     returns only success/count to the model (accepted residuals are
 #     documented in docker-compose.harden.yml).
@@ -213,6 +218,8 @@ managed_policy_main() {
           {"action": "tool.use", "resource": "skill:*", "effect": "allow"},
           {"action": "tool.use", "resource": "sensitive_read:*", "effect": "allow"},
           {"action": "tool.use", "resource": "sensitive_search:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "sqlgate:*", "effect": "allow"},
+          {"action": "tool.use", "resource": "sensitive_shell:*", "effect": "allow"},
           {"action": "plugin.use", "resource": "*", "effect": "deny"},
           ($match[] | {"action": "plugin.use", "resource": ., "effect": "allow"}),
           {"action": "plugin.use", "resource": "/opt/harness/sensitive-gate", "effect": "allow"},
@@ -229,7 +236,9 @@ managed_policy_main() {
           {"action": "subagent", "resource": "*", "effect": "allow"},
           {"action": "sensitive_read", "resource": "*", "effect": "allow"},
           {"action": "sensitive_search", "resource": "*", "effect": "allow"},
-          {"action": "skill", "resource": "*", "effect": "allow"}
+          {"action": "skill", "resource": "*", "effect": "allow"},
+          {"action": "sqlgate", "resource": "*", "effect": "allow"},
+          {"action": "sensitive_shell", "resource": "*", "effect": "allow"}
         ]
       }' >"$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null; then
     rm -f "$MANAGED_DIR/.opencode.json.managed.tmp" 2>/dev/null || true

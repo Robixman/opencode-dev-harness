@@ -273,6 +273,14 @@ if [ "$PROFILE" = "harden" ] && [ "$MODE" = "isolated" ]; then
     echo "cannot write the canary file under $HARNESS_SENSITIVE_DIR" >&2
     exit 1
   }
+  # The filename embeds the canary email on purpose: the shell canary probe (8b)
+  # lists /sensitive through the gate and asserts the email in a NAME is
+  # tokenised too, not only file contents.
+  printf 'canary filename probe: %s\n' "$HARDEN_CANARY_EMAIL" \
+    >"$HARNESS_SENSITIVE_DIR/contact-$HARDEN_CANARY_EMAIL.txt" || {
+    echo "cannot write the canary filename fixture under $HARNESS_SENSITIVE_DIR" >&2
+    exit 1
+  }
   ln -s canary.log "$HARNESS_SENSITIVE_DIR/link.log" 2>/dev/null || true
   ln -s /etc/passwd "$HARNESS_SENSITIVE_DIR/escape.log" 2>/dev/null || true
   printf 'binary\000probe\001\002\000\000tail\n' >"$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null || true
@@ -280,17 +288,36 @@ if [ "$PROFILE" = "harden" ] && [ "$MODE" = "isolated" ]; then
     if chown -R root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
        chmod 755 "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
        chmod 644 "$HARNESS_SENSITIVE_DIR/canary.log" 2>/dev/null &&
+       chmod 644 "$HARNESS_SENSITIVE_DIR/contact-$HARDEN_CANARY_EMAIL.txt" 2>/dev/null &&
        chmod 644 "$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null; then
       SENSITIVE_PERMS_OK=1
     fi
   elif sudo -n chown -R root:root "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
        sudo -n chmod 755 "$HARNESS_SENSITIVE_DIR" 2>/dev/null &&
        sudo -n chmod 644 "$HARNESS_SENSITIVE_DIR/canary.log" 2>/dev/null &&
+       sudo -n chmod 644 "$HARNESS_SENSITIVE_DIR/contact-$HARDEN_CANARY_EMAIL.txt" 2>/dev/null &&
        sudo -n chmod 644 "$HARNESS_SENSITIVE_DIR/blob.bin" 2>/dev/null; then
     SENSITIVE_PERMS_OK=1
   fi
   if [ "$SENSITIVE_PERMS_OK" != "1" ]; then
     echo "warning: cannot make the scratch sensitive dir root-owned 0755 (need root or passwordless sudo); the run will report CONDITIONAL and exit 1" >&2
+  fi
+
+  # The sql-gate audit volume is ${HARNESS_DATA_DIR}/sqlgate-audit, and the
+  # isolation overlay only replaces the HARNESS service's mounts. Without this,
+  # an isolated harden run would bind-mount the operator's ./data/home-h and
+  # Docker would create sqlgate-audit there as root. Redirect the shared prefix
+  # into the scratch root; the harness home still comes from the overlay.
+  HARNESS_DATA_DIR="$HARDEN_SCRATCH/data"
+  export HARNESS_DATA_DIR
+  mkdir -p "$HARNESS_DATA_DIR/sqlgate-audit" 2>/dev/null || true
+  if [ "$SENSITIVE_PERMS_OK" = "1" ]; then
+    # The image user is 10001; without the chown the service can boot but not
+    # append audit rows (it logs and keeps serving). Best effort: a real DB
+    # deployment makes the audit probe prove the write.
+    chown -R 10001:10001 "$HARNESS_DATA_DIR/sqlgate-audit" 2>/dev/null ||
+      sudo -n chown -R 10001:10001 "$HARNESS_DATA_DIR/sqlgate-audit" 2>/dev/null ||
+      true
   fi
 
   if [ -z "${OPENCHAMBER_UI_PASSWORD:-}" ]; then
@@ -938,6 +965,81 @@ if [ "$PROFILE" = "harden" ]; then
   }
   echo "hardened compose contract present (/sensitive:ro, HARNESS_PROFILE, PII scope + state dir)"
 
+  # 1b. sql-gate service, statically. The gate exists so the model never holds a
+  # database credential and never sees unredacted rows: it is internal-only (no
+  # published port), listens on 3000 over the compose network, keeps every DSN in
+  # ITS OWN service env, and owns a writable state dir for the per-query audit.
+  # The harness gets the URL and the alias allowlist, never a DSN.
+  harden_sqlgate="$(printf '%s\n' "$harden_static" | awk '
+    /^  [A-Za-z0-9_.-]+:$/ { svc=$0; sub(/^  /, "", svc); sub(/:$/, "", svc); next }
+    svc == "sql-gate" { print }
+  ')"
+  [ -n "$harden_sqlgate" ] || {
+    echo "docker-compose.harden.yml renders no sql-gate service (the hardened PII profile requires it)" >&2
+    exit 1
+  }
+  if printf '%s\n' "$harden_sqlgate" | grep -qE '^ +ports:'; then
+    echo "sql-gate publishes a host port; it must be reachable only on the compose network (no ports:)" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$harden_sqlgate" | grep -A3 -E '^ +expose:' | grep -qE '(^|[^0-9])3000([^0-9]|$)'; then
+    echo "sql-gate does not expose port 3000 on the compose network" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$harden_sqlgate" | grep -qF 'target: /app/state'; then
+    echo "sql-gate has no /app/state volume; its per-query audit would be lost with the container" >&2
+    exit 1
+  fi
+  # Value helpers for a rendered environment block ("NAME: value", value possibly
+  # quoted). An empty value is legitimate for SQLGATE_ALIASES/SQLGATE_DSNS, so
+  # presence is checked on the key line and values only where they must be set.
+  harden_harness_env() {
+    printf '%s\n' "$harden_harness" | sed -n "s/^ *$1: *//p" | tail -n 1 | sed 's/^"//; s/"$//'
+  }
+  [ -n "$(harden_harness_env SQLGATE_URL)" ] || {
+    echo "hardened harness service has no SQLGATE_URL; the sqlgate tool cannot reach the gate" >&2
+    exit 1
+  }
+  # The harness needs the URL and the alias allowlist key (the value may be empty
+  # in an isolated run: zero aliases is the documented fail-closed state). The
+  # DSN env belongs to the sql-gate service and may also be empty (no database);
+  # what matters is that it exists THERE and nowhere else.
+  if ! printf '%s\n' "$harden_harness" | grep -qE '^ +SQLGATE_ALIASES:'; then
+    echo "hardened harness service has no SQLGATE_ALIASES; the sqlgate tool has no alias allowlist" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$harden_sqlgate" | grep -qE '^ +SQLGATE_DSNS:'; then
+    echo "sql-gate service has no SQLGATE_DSNS env; it cannot resolve an alias to a database" >&2
+    exit 1
+  fi
+  # A DSN in the harness env would hand the model's own process the credentials
+  # the gate exists to withhold. Check the key and every DSN-looking value.
+  if printf '%s\n' "$harden_harness" | grep -q 'SQLGATE_DSNS'; then
+    echo "hardened harness service carries SQLGATE_DSNS; database credentials must stay in the sql-gate service" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$harden_harness" | grep -qE 'postgres(ql)?://'; then
+    echo "hardened harness service carries a postgres:// DSN value; it must never see database credentials" >&2
+    exit 1
+  fi
+  # Every DSN in the rendered file must live inside the sql-gate service block.
+  harden_dsn_all="$(printf '%s\n' "$harden_static" | grep -cE 'postgres(ql)?://' || true)"
+  harden_dsn_gate="$(printf '%s\n' "$harden_sqlgate" | grep -cE 'postgres(ql)?://' || true)"
+  [ "$harden_dsn_all" = "$harden_dsn_gate" ] || {
+    echo "a postgres:// DSN renders outside the sql-gate service ($harden_dsn_gate of $harden_dsn_all inside); credentials leaked into another service" >&2
+    exit 1
+  }
+  echo "sql-gate contract: internal-only (expose 3000, no published port), /app/state audit volume, DSNs confined to the service, harness gets URL + aliases only"
+
+  # 1c. The everyday contract must not grow a sql-gate service: the everyday stack
+  # has no gate and no database credentials, and a stray service there would drag
+  # the hardened surface into the everyday boot.
+  if grep -qE '^[[:space:]]+sql-gate:' docker-compose.pii.yml; then
+    echo "docker-compose.pii.yml defines a sql-gate service; the everyday stack must stay gate-free" >&2
+    exit 1
+  fi
+  echo "everyday compose carries no sql-gate service"
+
   # 2. The running container received that profile, and NOT the everyday values.
   # Compose reads ./.env unless --env-file is given, so without .env.harden the
   # everyday preset pin can leak in: assert the hardened pin and a token key that
@@ -958,19 +1060,35 @@ if [ "$PROFILE" = "harden" ]; then
 set -eu
 test "${HARNESS_PROFILE:-}" = harden
 test "${HARNESS_PII_SCOPE:-}" = harden
-test -n "${HARNESS_PII_STATE_DIR:-}"
+test "${HARNESS_PII_STATE_DIR:-}" = /home/harness/.local/share/pii-plugin-harden
 test "${OMO_SLIM_PRESET:-}" = harden
 test -n "${HARNESS_PII_TOKEN_KEY:-}"
 if [ -n "${HARDEN_EVERYDAY_TOKEN_KEY:-}" ]; then
   test "$HARNESS_PII_TOKEN_KEY" != "$HARDEN_EVERYDAY_TOKEN_KEY"
 fi
+# sql-gate wiring: the harness holds the URL and the alias allowlist only.
+test -n "${SQLGATE_URL:-}"
+case "$SQLGATE_URL" in
+  http://*|https://*) ;;
+  *) exit 1 ;;
+esac
+# The key must reach the harness even when the allowlist is empty (isolated run).
+test "${SQLGATE_ALIASES+set}" = set
+# No database credential of any kind may reach the harness process.
+test -z "${SQLGATE_DSNS:-}"
+if env | grep -q '^SQLGATE_DSNS='; then
+  exit 1
+fi
+if env | grep -qE 'postgres(ql)?://'; then
+  exit 1
+fi
 HARDEN_ENV_CHECK
   then
-    echo "hardened profile: in-container env is not harden (HARNESS_PROFILE/HARNESS_PII_SCOPE/HARNESS_PII_STATE_DIR/OMO_SLIM_PRESET) or the token key matches the everyday .env" >&2
+    echo "hardened profile: in-container env is not harden (HARNESS_PROFILE/HARNESS_PII_SCOPE/HARNESS_PII_STATE_DIR/OMO_SLIM_PRESET), the token key matches the everyday .env, or sql-gate wiring is wrong (SQLGATE_URL/SQLGATE_ALIASES missing, a DSN present)" >&2
     echo "hint: compose reads ./.env unless --env-file is given; deploy with --env-file .env.harden (the gate does when that file exists)" >&2
     exit 1
   fi
-  echo "in-container profile env: harden (scope, state dir, preset pin; token key distinct from .env)"
+  echo "in-container profile env: harden (scope, state dir, preset pin; token key distinct from .env; sql-gate URL + aliases, no DSN)"
 
   # 3. Managed policy file: root-owned, 0644, no .jsonc shadow, and the shape the
   # entrypoint's hardened boot writes (deny-catch-alls first, allows after).
@@ -1007,9 +1125,9 @@ HARDEN_MANAGED_CHECK
     | (($c.policies | type) == "array")
       and ($tdeny != null)
       and (all($tool[]; .key >= $tdeny.key))
-      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
+      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search","sqlgate","sensitive_shell"][];
               . as $act | any($tallows[]; . == ($act + ":*"))))
-      and (all($tallows[]; (test("^(read|grep|glob)(:.*)?$") | not)))
+      and (all($tallows[]; (test("^(read|grep|glob|shell|bash)(:.*)?$") | not)))
       and ($pdeny != null and $pallow != null and $pallow > $pdeny)
       and (any($ptargets[]; . == "/opt/harness/pii-plugin"))
       and (any($ptargets[]; . == "/opt/harness/sensitive-gate"))
@@ -1020,15 +1138,15 @@ HARDEN_MANAGED_CHECK
       and (any($mplugins[]; . == "/opt/harness/sensitive-gate" or startswith("/opt/harness/sensitive-gate/")))
       and (($c.permissions | type) == "array")
       and ($pdenyall != null)
-      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
+      and (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search","sqlgate","sensitive_shell"][];
               . as $act | any($pe[]; .value.action == $act and .value.effect == "allow" and .key > $pdenyall)))
-      and (all($pe[]; ((.value.action == "read" or .value.action == "grep" or .value.action == "glob") and .value.effect == "allow") | not))
+      and (all($pe[]; ((.value.action == "read" or .value.action == "grep" or .value.action == "glob" or .value.action == "shell" or .value.action == "bash") and .value.effect == "allow") | not))
   ' <"$HARDEN_SCRATCH/opencode-managed.json" >/dev/null; then
-    echo "managed policy shape is wrong (tool.use catch-all, gated tool allow-list without read/grep/glob, plugin.use order/targets incl. sensitive-gate, managed plugins, permissions allow-list)" >&2
+    echo "managed policy shape is wrong (tool.use catch-all, gated tool allow-list incl. sqlgate/sensitive_shell without read/grep/glob, plugin.use order/targets incl. sensitive-gate, managed plugins, permissions allow-list)" >&2
     sed -n '1,80p' "$HARDEN_SCRATCH/opencode-managed.json" >&2 || true
     exit 1
   fi
-  echo "managed policy: deny-catch-alls first, absolute plugin allow-list (pii-plugin + sensitive-gate), builtin read/grep/glob denied in both channels"
+  echo "managed policy: deny-catch-alls first, absolute plugin allow-list (pii-plugin + sensitive-gate), builtin read/grep/glob denied in both channels, sqlgate + sensitive_shell allowed"
 
   # 4. Immutability for the harness user (the file is the policy; a writable
   # copy would be no policy at all).
@@ -1172,7 +1290,7 @@ OPENCODE_API
         ([ $rules[] | select(gm($a; .action) and gm($r; .resource)) ] | last | .effect) // "ask";
       (.data | length) > 0
       and (([.data[] | select(.id == "build")][0] // .data[0]) as $agent
-        | (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search"][];
+        | (all(["edit","question","todowrite","subagent","skill","sensitive_read","sensitive_search","sqlgate","sensitive_shell"][];
                . as $a | ev($agent.permissions; $a; "probe") == "allow"))
           and (all(["webfetch","websearch","shell","mcp","read","grep","glob"][];
                    . as $a | ev($agent.permissions; $a; "probe") == "deny")))
@@ -1180,7 +1298,7 @@ OPENCODE_API
       echo "hardened catalog: the running server still allows a raw/deferred tool (webfetch/websearch/shell/mcp/read/grep/glob) or denies a gated tool (GET /api/agent)" >&2
       exit 1
     fi
-    echo "hardened catalog: gated tools allowed; webfetch, websearch, shell, mcp and the raw read/grep/glob primitives denied (GET /api/agent permission rulesets)"
+    echo "hardened catalog: gated tools (incl. sqlgate, sensitive_shell) allowed; webfetch, websearch, shell, mcp and the raw read/grep/glob primitives denied (GET /api/agent permission rulesets)"
   else
     # Static shape (check 3) plus a CLI sanity check is the strongest evidence
     # available without the server API; say so instead of pretending.
@@ -1200,6 +1318,156 @@ OPENCODE_API
     exit 1
   fi
   echo "sensitive-gate self-test passed (path/symlink/binary/rg/token checks in-container)"
+
+  # 7a. Cross-profile token isolation, in-container. The hardened profile pins
+  # HARNESS_PII_SCOPE=harden and its own key; the everyday default is scope
+  # "global". The scope is mixed into every token HMAC (tokenize.ts:tokenFor) and
+  # into the audit valueHmac, so the same value must mint three different tokens
+  # under (key, harden), (key, global) and (different key, harden). A token minted
+  # in one profile therefore cannot be in the other's vault/restore set: restore
+  # lookups are by token string, and those strings never collide. This also pins
+  # the state-dir and scope values the compose contract declares.
+  if ! compose exec -T --user harness "$SERVICE" sh -c 'cat > /tmp/harden-scope-probe.ts' <<'HARDEN_SCOPE_TS'
+import { createTokenService } from "/opt/harness/pii-plugin/tokenize.ts"
+
+const key = process.env.HARNESS_PII_TOKEN_KEY ?? ""
+const scope = process.env.HARNESS_PII_SCOPE ?? ""
+const stateDir = process.env.HARNESS_PII_STATE_DIR ?? ""
+const value = process.env.PROBE_EMAIL ?? ""
+const expectedStateDir = "/home/harness/.local/share/pii-plugin-harden"
+const problems: string[] = []
+
+if (!key || key.length < 16) problems.push("HARNESS_PII_TOKEN_KEY missing or too short")
+if (scope !== "harden") problems.push(`HARNESS_PII_SCOPE is '${scope}', expected harden`)
+if (stateDir !== expectedStateDir) problems.push(`HARNESS_PII_STATE_DIR is '${stateDir}', expected ${expectedStateDir}`)
+if (!/^[^@\s]+@[^@\s]+$/.test(value)) problems.push("canary email missing")
+
+if (problems.length > 0) {
+  console.log("FAIL:" + problems.join("; "))
+  process.exit(2)
+}
+
+const sameKeyOtherScope = createTokenService({
+  key,
+  scope: "global",
+  isKnownToken: () => false,
+})
+const otherKeySameScope = createTokenService({
+  key: key + "-cross-profile",
+  scope,
+  isKnownToken: () => false,
+})
+const harden = createTokenService({ key, scope, isKnownToken: () => false })
+
+const tokens = [
+  harden.tokenFor("EMAIL", value),
+  sameKeyOtherScope.tokenFor("EMAIL", value),
+  otherKeySameScope.tokenFor("EMAIL", value),
+]
+const hmaccs = [
+  harden.valueHmac("EMAIL", value),
+  sameKeyOtherScope.valueHmac("EMAIL", value),
+  otherKeySameScope.valueHmac("EMAIL", value),
+]
+
+function distinct(values: string[]): boolean {
+  return values[0] !== values[1] && values[0] !== values[2] && values[1] !== values[2]
+}
+
+if (!tokens.every((t) => /^EMAIL_[0-9A-F]{12}$/.test(t))) {
+  problems.push("a minted token is not EMAIL_<12 hex>: " + tokens.join(","))
+}
+if (!distinct(tokens)) problems.push("the same value minted the same token across profile key/scope")
+if (!distinct(hmaccs)) problems.push("the same value produced the same valueHmac across profile key/scope")
+
+if (problems.length > 0) {
+  console.log("FAIL:" + problems.join("; "))
+  process.exit(2)
+}
+console.log(
+  "OK scope=" + scope + " state=" + stateDir +
+    " harden=" + tokens[0] + " global=" + tokens[1] + " otherkey=" + tokens[2],
+)
+HARDEN_SCOPE_TS
+  then
+    echo "cannot install the cross-profile token probe in the container" >&2
+    exit 1
+  fi
+  if ! compose exec -T -e PROBE_EMAIL="$HARDEN_CANARY_EMAIL" --user harness "$SERVICE" \
+    bun run /tmp/harden-scope-probe.ts; then
+    echo "cross-profile token isolation probe failed: harden scope/key must mint distinct tokens and valueHmac from the everyday default (global) and from a different key" >&2
+    exit 1
+  fi
+  echo "cross-profile token isolation: harden (key+scope) mints tokens/valueHmac distinct from global-scope and from a different key (no cross-profile restore)"
+
+  # 7b. sql-gate service: its own self-test (no DB required: the executor and the
+  # redaction pipeline are exercised with injected fakes) and the /health contract
+  # {ok, aliases, engine}. The service is a bun image, so probe with bun fetch
+  # (curl is not guaranteed to be installed). A missing self-test file or a dead
+  # service is a failed deployment, not a skip.
+  sql_gate_src="$(compose exec -T sql-gate sh -c '
+    for d in /app/src /app; do
+      if [ -f "$d/self-test.ts" ]; then printf %s "$d"; break; fi
+    done
+  ' 2>/dev/null | tr -d ' \r\n')"
+  [ -n "$sql_gate_src" ] || {
+    echo "sql-gate container has no self-test.ts under /app/src or /app (image contract drifted)" >&2
+    exit 1
+  }
+  if ! compose exec -T sql-gate sh -c "cd $sql_gate_src && bun run self-test.ts"; then
+    echo "sql-gate self-test failed (bun run self-test.ts in $sql_gate_src)" >&2
+    exit 1
+  fi
+  echo "sql-gate self-test passed (statement policy, caps, redaction, audit shape; no DB)"
+  sql_gate_health="$(compose exec -T sql-gate sh -c 'bun -e "fetch(\"http://127.0.0.1:3000/health\").then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()) }).catch(() => process.exit(1))"' 2>/dev/null)" || {
+    echo "sql-gate /health did not answer on 127.0.0.1:3000" >&2
+    exit 1
+  }
+  if ! printf '%s' "$sql_gate_health" | compose exec -T --user harness "$SERVICE" jq -e '
+    .ok == true
+    and ((.aliases | type) == "array")
+    and (.engine != null)
+  ' >/dev/null 2>&1; then
+    echo "sql-gate /health shape is wrong (expected {ok:true, aliases:[...], engine present}): ${sql_gate_health:-empty}" >&2
+    exit 1
+  fi
+  echo "sql-gate health: ok, aliases array, engine reported"
+
+  # 7c. Per-query audit, dynamically. The static /app/state volume is asserted in
+  # 1b; proving the file grows needs a reachable database, which the isolated run
+  # deliberately does not have. /health lists the service's configured aliases: an
+  # empty list means no DSN is configured, so the dynamic half is SKIPPED with a
+  # CONDITIONAL warning (never a silent pass). With an alias configured, one
+  # read-only query must succeed and leave audit rows behind; a connection/timeout
+  # class still means "no reachable DB" (CONDITIONAL); any other failure is a gate
+  # failure.
+  if [ "$(printf '%s' "$sql_gate_health" | compose exec -T --user harness "$SERVICE" jq -r '.aliases | length' 2>/dev/null || printf 0)" = "0" ]; then
+    HARDEN_CONDITIONAL=1
+    echo "warning: sql-gate has no DSN configured (health aliases empty); the audit FILE is unverified in this run (its /app/state volume is statically asserted)" >&2
+  else
+    sql_gate_alias="$(printf '%s' "$sql_gate_health" | compose exec -T --user harness "$SERVICE" jq -r '.aliases[0] // empty' 2>/dev/null || true)"
+    sql_gate_query="$(compose exec -T -e PROBE_ALIAS="$sql_gate_alias" sql-gate sh -c 'bun -e "fetch(\"http://127.0.0.1:3000/query\", { method: \"POST\", headers: { \"content-type\": \"application/json\" }, body: JSON.stringify({ alias: process.env.PROBE_ALIAS, sql: \"select 1\" }) }).then(async (r) => { process.stdout.write(await r.text()) }).catch(() => process.exit(1))"' 2>/dev/null || true)"
+    sql_gate_ok="$(printf '%s' "$sql_gate_query" | compose exec -T --user harness "$SERVICE" jq -r '.ok == true' 2>/dev/null || printf 'false')"
+    if [ "$sql_gate_ok" = "true" ]; then
+      if ! compose exec -T sql-gate sh -c 'test -s /app/state/audit.jsonl'; then
+        echo "sql-gate answered a query but /app/state/audit.jsonl is empty or missing (per-query audit broken)" >&2
+        exit 1
+      fi
+      echo "sql-gate audit: /app/state/audit.jsonl written after a live read-only query"
+    else
+      sql_gate_err="$(printf '%s' "$sql_gate_query" | compose exec -T --user harness "$SERVICE" jq -r '[(.error.code // ""), (.error.class // "")] | join(" ")' 2>/dev/null || true)"
+      case "$sql_gate_err" in
+        *[Cc]onnection*|*[Tt]imeout*)
+          HARDEN_CONDITIONAL=1
+          echo "warning: sql-gate cannot reach its configured database (error: ${sql_gate_err:-unknown}); the audit FILE is unverified in this run (its /app/state volume is statically asserted)" >&2
+          ;;
+        *)
+          echo "sql-gate query probe failed for a non-connection reason (alias ${sql_gate_alias:-unknown}, error: ${sql_gate_err:-$(printf '%s' "$sql_gate_query" | head -c 300)}); the gate must answer select 1" >&2
+          exit 1
+          ;;
+      esac
+    fi
+  fi
 
   # 8. Gate canary probe, directly in-container (no OpenCode session needed):
   # read the canary through the gate's own pipeline (gate.ts, which the tools
@@ -1374,6 +1642,319 @@ HARDEN_GATE_LIVE_TS
     exit 1
   fi
 
+  # 8b. sensitive_shell / sqlgate canary probe, in-container. Both tools are the
+  # new gated channels: a shell that only runs an argv allowlist (ls / git status)
+  # with stdout+stderr through the redactor, and a SQL channel that accepts only
+  # an alias from SQLGATE_ALIASES. The probe exercises the TOOL wrappers (not a
+  # re-implementation): it loads the shipped plugin, captures its registrations
+  # with a minimal host context, and calls execute() directly. The plugin imports
+  # the host-provided `effect` package, absent from a standalone bun run, so the
+  # shipped tree is copied to /tmp with a tiny Effect shim. A surface the shim or
+  # the probe cannot drive exits 3 and turns the run CONDITIONAL, never green.
+  compose exec -T -e SHELL_CANARY_EMAIL="$HARDEN_CANARY_EMAIL" --user harness "$SERVICE" sh -s <<'HARDEN_SHELL_REPO' || {
+set -eu
+rm -rf /workspace/verify-shell-repo
+mkdir -p /workspace/verify-shell-repo
+cd /workspace/verify-shell-repo
+git init -q .
+: > "untracked-${SHELL_CANARY_EMAIL}.txt"
+HARDEN_SHELL_REPO
+    echo "cannot prepare the scratch git repo for the shell canary probe" >&2
+    exit 1
+  }
+  if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_GATE_COPY'
+set -eu
+root=/tmp/harden-gate-probe
+rm -rf "$root"
+mkdir -p "$root/pkg/sensitive-gate/node_modules/effect" "$root/pkg/pii-plugin"
+cp -a /opt/harness/sensitive-gate/. "$root/pkg/sensitive-gate/"
+cp -a /opt/harness/pii-plugin/. "$root/pkg/pii-plugin/"
+cat > "$root/pkg/sensitive-gate/node_modules/effect/package.json" <<'JSON'
+{"name":"effect","version":"0.0.0","type":"module","main":"index.js"}
+JSON
+cat > "$root/pkg/sensitive-gate/node_modules/effect/index.js" <<'JS'
+class Eff {
+  constructor(fn) { this.fn = fn }
+  pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this) }
+  *[Symbol.iterator]() { return yield this }
+}
+function eff(fn) { return new Eff(fn) }
+function run(value) { return value instanceof Eff ? value.fn() : Promise.resolve(value) }
+const Effect = {
+  gen(fn) {
+    return eff(async () => {
+      const iterator = fn()
+      let input
+      let pending = null
+      for (;;) {
+        let step
+        if (pending !== null) {
+          const error = pending
+          pending = null
+          step = iterator.throw(error)
+        } else {
+          step = iterator.next(input)
+        }
+        if (step.done) return step.value
+        try {
+          input = await run(step.value)
+        } catch (error) {
+          pending = error
+        }
+      }
+    })
+  },
+  promise(fn) { return eff(async () => await fn()) },
+  tryPromise(arg) {
+    const fn = typeof arg === "function" ? arg : (arg && (arg.try || arg.tryPromise))
+    return eff(async () => await fn())
+  },
+  sync(fn) { return eff(async () => fn()) },
+  succeed(value) { return eff(async () => value) },
+  fail(error) { return eff(async () => { throw error instanceof Error ? error : new Error(String(error)) }) },
+  die(error) { return eff(async () => { throw error instanceof Error ? error : new Error(String(error)) }) },
+  void: eff(async () => undefined),
+  all(items) { return eff(async () => Promise.all(items.map(run))) },
+  forEach(items, fn) { return eff(async () => { const out = []; for (const item of items) out.push(await run(fn(item))); return out }) },
+  catchAll(value, fn) { return eff(async () => { try { return await run(value) } catch (error) { return run(fn(error)) } }) },
+  catchCause(value, fn) { return eff(async () => { try { return await run(value) } catch (error) { return run(fn(error)) } }) },
+  map(value, fn) { return eff(async () => fn(await run(value))) },
+  flatMap(value, fn) { return eff(async () => run(fn(await run(value)))) },
+  runPromise(value) { return run(value) },
+}
+globalThis.__harnessEffectRun = run
+export { Effect }
+export default { Effect }
+JS
+HARDEN_GATE_COPY
+  then
+    echo "cannot stage the gate plugin copy for the shell canary probe" >&2
+    exit 1
+  fi
+  if ! compose exec -T --user harness "$SERVICE" sh -c 'cat > /tmp/harden-gate-probe/probe.ts' <<'HARDEN_SHELL_TS'
+type Tool = { name: string; input?: any; execute: (input: any, context: any) => any }
+
+const mode = process.env.SHELL_PROBE_MODE ?? "run"
+const canaryEmail = process.env.SHELL_CANARY_EMAIL ?? ""
+const canaryDir = process.env.SHELL_CANARY_DIR ?? "/sensitive"
+const repoDir = process.env.SHELL_REPO_DIR ?? "/workspace/verify-shell-repo"
+const problems: string[] = []
+const notes: string[] = []
+
+// A fresh process with SQLGATE_ALIASES empty (compose also passes -e
+// SQLGATE_ALIASES=): clear it BEFORE the plugin module loads, so a config read at
+// import time sees the empty list too.
+if (mode === "no-alias") process.env.SQLGATE_ALIASES = ""
+
+let mod: any
+try {
+  mod = await import("/tmp/harden-gate-probe/pkg/sensitive-gate/index.ts")
+} catch (error) {
+  console.log("IFACE_UNSUPPORTED: plugin import failed: " + String((error as any)?.message ?? error))
+  process.exit(3)
+}
+const plugin = mod?.default ?? mod
+const runner = (globalThis as any).__harnessEffectRun
+if (typeof plugin?.effect !== "function" || typeof runner !== "function") {
+  console.log("IFACE_UNSUPPORTED: plugin.effect or the Effect shim is unavailable")
+  process.exit(3)
+}
+
+const tools = new Map<string, Tool>()
+const asserted: string[] = []
+const context = { sessionID: "verify-shell", agent: "build", messageID: "verify", id: "verify" }
+const ctx = {
+  permission: {
+    // Returning [] makes `yield* ctx.permission.assert(...)` a no-op delegation.
+    assert: (input: any) => {
+      asserted.push(String(input?.action ?? ""))
+      return []
+    },
+  },
+  tool: {
+    transform: (fn: any) => {
+      fn({ add: (tool: Tool) => { tools.set(tool.name, tool) } })
+      return []
+    },
+  },
+}
+try {
+  await runner(plugin.effect(ctx))
+} catch (error) {
+  console.log("IFACE_UNSUPPORTED: plugin registration failed: " + String((error as any)?.message ?? error))
+  process.exit(3)
+}
+
+const shell = tools.get("sensitive_shell")
+const sqlgate = tools.get("sqlgate")
+if (!shell || !sqlgate) {
+  console.log("FAIL: registered tools are [" + [...tools.keys()].join(",") + "]; need sensitive_shell and sqlgate")
+  process.exit(2)
+}
+
+function propsOf(tool: Tool): Record<string, any> {
+  const input = tool?.input
+  return input && typeof input === "object" && input.properties ? input.properties : {}
+}
+// Build the shell input from the tool's own schema: some shapes take
+// {command, args}, some {args}, some {argv}. The target dir is passed as the
+// cargo-culted cwd/path property when the schema has one.
+function shellInput(tool: Tool, argv: string[], extra: Record<string, any> = {}): any {
+  const props = propsOf(tool)
+  const out: Record<string, any> = { ...extra }
+  if (props.command) {
+    out.command = argv[0]
+    if (props.args) out.args = argv.slice(1)
+    else if (props.argv) out.argv = argv.slice(1)
+    else out.args = argv.slice(1)
+  } else if (props.argv) {
+    out.argv = argv
+  } else {
+    out.args = argv
+  }
+  return out
+}
+function targetExtra(tool: Tool, target: string): Record<string, any> {
+  const props = propsOf(tool)
+  const key = ["path", "cwd", "dir", "workdir"].find((k) => props[k])
+  return key ? { [key]: target } : {}
+}
+function textOf(result: any): string {
+  if (!result) return ""
+  return String(result.content ?? result.output?.text ?? "")
+}
+function exitCodeOf(result: any): string {
+  const value =
+    result?.metadata?.exit ?? result?.metadata?.exitCode ?? result?.metadata?.exit_code ??
+    result?.exitCode ?? result?.output?.exitCode
+  return value === undefined || value === null ? "" : String(value)
+}
+async function call(tool: Tool, input: any) {
+  asserted.length = 0
+  try {
+    const result = await runner(tool.execute(input, context))
+    return { ok: true as const, result, asserted: [...asserted] }
+  } catch (error) {
+    return { ok: false as const, message: String((error as any)?.message ?? error), asserted: [...asserted] }
+  }
+}
+
+if (mode === "run") {
+  // (a) ls: filenames leave through the redactor, so the canary email embedded in
+  // a name must appear as an EMAIL_ token and never raw. Exit 0 must be reported.
+  const ls = await call(shell, shellInput(shell, ["ls", canaryDir], targetExtra(shell, "/workspace")))
+  if (!ls.ok) {
+    problems.push("sensitive_shell ls " + canaryDir + " refused: " + ls.message)
+  } else {
+    const text = textOf(ls.result)
+    if (!/EMAIL_[0-9A-F]{12}/.test(text)) problems.push("sensitive_shell ls returned no EMAIL_ token for the canary filename")
+    if (text.includes(canaryEmail)) problems.push("sensitive_shell ls leaked the raw canary email")
+    if (exitCodeOf(ls.result) !== "0") problems.push("sensitive_shell ls did not report exit 0 (got '" + exitCodeOf(ls.result) + "')")
+    if (!ls.asserted.includes("sensitive_shell")) problems.push("sensitive_shell did not assert the sensitive_shell permission")
+  }
+
+  // (b) git status in a scratch repo whose untracked file NAME embeds the canary
+  // email: stdout passes through the gate, so the raw address must be absent.
+  // Prefer the tool's own cwd/path property; fall back to `git -C <repo> status`
+  // only when the schema offers no way to point at the repo.
+  const gitExtra = targetExtra(shell, repoDir)
+  let git = await call(shell, shellInput(shell, ["git", "status"], gitExtra))
+  if (!git.ok && Object.keys(gitExtra).length === 0) {
+    notes.push("git status without a target property refused (" + git.message + "); retried with git -C")
+    git = await call(shell, shellInput(shell, ["git", "-C", repoDir, "status"]))
+  }
+  if (!git.ok) {
+    problems.push("sensitive_shell git status refused: " + git.message)
+  } else {
+    const text = textOf(git.result)
+    if (text.includes(canaryEmail)) problems.push("sensitive_shell git status leaked the raw canary email")
+    if (!/EMAIL_[0-9A-F]{12}/.test(text)) problems.push("sensitive_shell git status returned no EMAIL_ token for the canary filename")
+    if (exitCodeOf(git.result) !== "0") problems.push("sensitive_shell git status did not report exit 0 (got '" + exitCodeOf(git.result) + "')")
+  }
+
+  // (c) refusals: a string where an argv array is required, a command outside the
+  // allowlist, a forbidden flag, and a path outside the allowed roots.
+  const props = propsOf(shell)
+  const stringArgs = props.command
+    ? { command: "ls", args: canaryDir }
+    : props.argv
+      ? { argv: "ls " + canaryDir }
+      : { args: "ls " + canaryDir }
+  const refusalCases: Array<[string, any]> = [
+    ["args as a string", stringArgs],
+    ["git log", shellInput(shell, ["git", "log"], targetExtra(shell, repoDir))],
+    ["ls -L", shellInput(shell, ["ls", "-L", canaryDir], targetExtra(shell, "/workspace"))],
+    ["a path outside the roots", shellInput(shell, ["ls", "/etc"], targetExtra(shell, "/workspace"))],
+  ]
+  for (const [label, input] of refusalCases) {
+    const outcome = await call(shell, input)
+    if (outcome.ok) problems.push("sensitive_shell accepted " + label)
+  }
+
+  // (d) sqlgate with an alias that is not in SQLGATE_ALIASES must refuse before
+  // any HTTP/DB work.
+  const sqlProps = propsOf(sqlgate)
+  const aliasKey = sqlProps.alias ? "alias" : (Object.keys(sqlProps).find((k) => sqlProps[k]?.type === "string") ?? "alias")
+  const sqlKey = sqlProps.sql ? "sql" : (Object.keys(sqlProps).filter((k) => k !== aliasKey && sqlProps[k]?.type === "string")[0] ?? "sql")
+  const unknownAlias = await call(sqlgate, { [aliasKey]: "definitely-not-configured", [sqlKey]: "select 1" })
+  if (unknownAlias.ok) problems.push("sqlgate accepted an alias outside SQLGATE_ALIASES")
+  else if (!/alias/i.test(unknownAlias.message)) notes.push("unknown-alias refusal did not mention 'alias': " + unknownAlias.message)
+} else if (mode === "no-alias") {
+  // A fresh process with SQLGATE_ALIASES empty (cleared above before import and
+  // passed as -e SQLGATE_ALIASES=): with no allowlist entry, the tool must refuse
+  // every alias.
+  const sqlProps = propsOf(sqlgate)
+  const aliasKey = sqlProps.alias ? "alias" : (Object.keys(sqlProps).find((k) => sqlProps[k]?.type === "string") ?? "alias")
+  const sqlKey = sqlProps.sql ? "sql" : (Object.keys(sqlProps).filter((k) => k !== aliasKey && sqlProps[k]?.type === "string")[0] ?? "sql")
+  const outcome = await call(sqlgate, { [aliasKey]: "verify", [sqlKey]: "select 1" })
+  if (outcome.ok) problems.push("sqlgate accepted a query with SQLGATE_ALIASES empty")
+} else {
+  console.log("FAIL: unknown probe mode " + mode)
+  process.exit(2)
+}
+
+if (problems.length > 0) {
+  console.log("FAIL:" + problems.join("; "))
+  process.exit(2)
+}
+console.log("OK " + mode + (notes.length > 0 ? " notes=" + notes.join(" | ") : ""))
+HARDEN_SHELL_TS
+  then
+    echo "cannot install the shell/sqlgate probe in the container" >&2
+    exit 1
+  fi
+
+  harden_shell_run() {
+    harden_shell_mode="$1"
+    shift
+    compose exec -T -e SHELL_PROBE_MODE="$harden_shell_mode" -e SHELL_CANARY_EMAIL="$HARDEN_CANARY_EMAIL" \
+      -e SHELL_CANARY_DIR=/sensitive -e SHELL_REPO_DIR=/workspace/verify-shell-repo \
+      "$@" --user harness "$SERVICE" bun run /tmp/harden-gate-probe/probe.ts
+  }
+  harden_shell_rc=0
+  # A non-empty allowlist proves the "alias not in list" refusal; the empty-list
+  # refusal is probed in the second process below.
+  harden_shell_run run -e SQLGATE_ALIASES=verify >"$HARDEN_SCRATCH/shell-probe.out" 2>&1 || harden_shell_rc=$?
+  harden_alias_rc=0
+  harden_shell_run no-alias -e SQLGATE_ALIASES= >"$HARDEN_SCRATCH/shell-alias-probe.out" 2>&1 || harden_alias_rc=$?
+  compose exec -T --user harness "$SERVICE" sh -c \
+    'rm -rf /tmp/harden-gate-probe /workspace/verify-shell-repo' 2>/dev/null || true
+  if [ "$harden_shell_rc" = "3" ] || [ "$harden_alias_rc" = "3" ]; then
+    HARDEN_CONDITIONAL=1
+    echo "warning: sensitive_shell/sqlgate tool surface not drivable by this probe (exit 3); update scripts/verify-stack.sh" >&2
+    sed -n '1,10p' "$HARDEN_SCRATCH/shell-probe.out" >&2 || true
+    sed -n '1,10p' "$HARDEN_SCRATCH/shell-alias-probe.out" >&2 || true
+  elif [ "$harden_shell_rc" != "0" ] || [ "$harden_alias_rc" != "0" ]; then
+    echo "sensitive_shell/sqlgate canary probe failed (exit $harden_shell_rc/$harden_alias_rc):" >&2
+    sed -n '1,20p' "$HARDEN_SCRATCH/shell-probe.out" >&2 || true
+    sed -n '1,20p' "$HARDEN_SCRATCH/shell-alias-probe.out" >&2 || true
+    exit 1
+  else
+    echo "sensitive_shell: ls/git status output tokenised (no raw canary); string args, git log, ls -L and out-of-root paths refused"
+    echo "sqlgate: alias outside SQLGATE_ALIASES refused; empty SQLGATE_ALIASES refuses every query"
+  fi
+
+
   # 9. Managed-plugin probe. The entrypoint re-registers the PII plugin in the
   # USER config on every start, which would make "the plugin survives" trivial.
   # So: remove the user-layer entry, reload the RUNNING server (POST
@@ -1516,12 +2097,15 @@ HARDEN_BEAT_PROBE
   echo "user-layer opencode.json restored after the managed-plugin probe"
 
   # 10. Everyday isolation, statically: the everyday contract must not know the
-  # hardened variables, so a harden boot can never leak into it.
-  if grep -qE 'HARNESS_PROFILE|HARNESS_SENSITIVE_DIR' docker-compose.pii.yml; then
-    echo "docker-compose.pii.yml references the hardened profile (HARNESS_PROFILE/HARNESS_SENSITIVE_DIR); the everyday contract must stay untouched" >&2
+  # hardened variables (nor the sql-gate surface), so a harden boot can never leak
+  # into it. HARNESS_PII_SCOPE is absent on purpose: the everyday profile uses the
+  # plugin default scope "global", and the cross-profile token probe (7a) proves
+  # that scope and the harden scope mint disjoint tokens.
+  if grep -qE 'HARNESS_PROFILE|HARNESS_SENSITIVE_DIR|HARNESS_PII_SCOPE|SQLGATE' docker-compose.pii.yml; then
+    echo "docker-compose.pii.yml references the hardened profile (HARNESS_PROFILE/HARNESS_SENSITIVE_DIR/HARNESS_PII_SCOPE/SQLGATE*); the everyday contract must stay untouched" >&2
     exit 1
   fi
-  echo "everyday example carries no hardened-profile variables"
+  echo "everyday example carries no hardened-profile variables (incl. PII scope and sql-gate)"
 
   # 11. Session canary e2e (opt-in: HARNESS_VERIFY_PII_E2E=1). A real OpenCode
   # session is driven against a canned OpenAI-compatible recorder bound to

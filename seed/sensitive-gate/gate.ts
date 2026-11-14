@@ -11,6 +11,7 @@
  */
 
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   closeSync,
   constants,
@@ -36,6 +37,32 @@ export const SEARCH_LINE_CHARS = 2000
 export const SEARCH_TIMEOUT_MS = 10_000
 export const SEARCH_MAX_BUFFER = 8 * 1024 * 1024
 export const DEFAULT_RG_BIN = "/usr/bin/rg"
+
+/** `sensitive_shell`: the only two command shapes the hardened profile allows. */
+export const SHELL_ROOT = "/workspace"
+export const SHELL_TIMEOUT_MS = 10_000
+export const SHELL_MAX_OUTPUT = 1024 * 1024
+export const SHELL_USAGE = '["ls","-la","/workspace"] or ["git","status","--porcelain"]'
+export const LS_SHORT_FLAG_LETTERS = "aAlh1dRtrSiF"
+export const LS_LONG_FLAGS = Object.freeze(["--color=never", "--full-time"])
+export const GIT_STATUS_FLAGS = Object.freeze([
+  "--porcelain",
+  "--short",
+  "--long",
+  "-b",
+  "-u",
+  "-uno",
+  "-unormal",
+  "-uall",
+])
+
+/** `sqlgate` talks to the compose-network service; SQLGATE_URL must be set. */
+export const SQLGATE_DEFAULT_URL = "http://sql-gate:3000"
+export const SQLGATE_TIMEOUT_MS = 20_000
+// Only these error classes are echoed back to the model; anything else from
+// the service is substituted with "unknown" (see sqlGateServiceError).
+const SQLGATE_ERROR_CLASSES = new Set(["syntax", "permission", "timeout", "connection", "policy"])
+export const SQLGATE_MAX_SQL_CHARS = 100_000
 
 /** Flags that turn ripgrep into an arbitrary-exec/read/symlink/decompress escape. */
 export const BANNED_RG_FLAGS = Object.freeze([
@@ -115,6 +142,13 @@ export function gateConfig(env = process.env) {
       SEARCH_TIMEOUT_MS,
     ),
     rgBin: envValue(env, "HARNESS_SENSITIVE_RG_BIN") || DEFAULT_RG_BIN,
+    // `sensitive_shell` shares the read roots; its cwd is pinned to the
+    // workspace mount (not env-driven: the plan owns that boundary).
+    shellTimeoutMs: positiveInt(
+      envValue(env, "HARNESS_SENSITIVE_SHELL_TIMEOUT_MS"),
+      SHELL_TIMEOUT_MS,
+    ),
+    shellRoot: SHELL_ROOT,
   })
 }
 
@@ -555,19 +589,412 @@ export function runSensitiveSearch(target, input = {}, deps) {
 }
 
 /**
+ * Redact-then-slice for text that is NOT line-numbered (`sensitive_shell`,
+ * `sqlgate`). Same rule as pageText: the caller redacts the full text first, so
+ * a slice can never split a raw value across the cut. A line that alone exceeds
+ * the byte budget is replaced by a marker, never emitted partially.
+ */
+export function sliceRenderedText(text, limits = {}) {
+  const source = String(text ?? "")
+  if (source === "") return { text: "", lines: 0, clamped: false }
+  const all = source.split("\n")
+  const maxLines = Math.max(1, limits.pageLines ?? PAGE_MAX_LINES)
+  const maxBytes = Math.max(1, limits.pageBytes ?? PAGE_MAX_BYTES)
+  const out = []
+  let bytes = 0
+  let index = 0
+  let clamped = false
+  while (index < all.length && out.length < maxLines) {
+    const line = all[index]
+    const size = Buffer.byteLength(line, "utf8") + (out.length > 0 ? 1 : 0)
+    if (size > maxBytes && out.length === 0) {
+      out.push(`[line too long, ${Buffer.byteLength(line, "utf8")} bytes; output truncated]`)
+      index = all.length
+      clamped = true
+      break
+    }
+    if (bytes + size > maxBytes) break
+    out.push(line)
+    bytes += size
+    index += 1
+  }
+  const remaining = all.length - index
+  if (remaining > 0) {
+    out.push(`(truncated: ${remaining} more line(s); output capped at ${maxLines} lines / ${maxBytes} bytes)`)
+    clamped = true
+  }
+  return { text: out.join("\n"), lines: out.length, clamped }
+}
+
+function shellRefuse(code, message) {
+  return { ok: false, code, message: `sensitive_shell: ${message}` }
+}
+
+function lsFlagError(token) {
+  if (LS_LONG_FLAGS.includes(token)) return null
+  if (token === "-L" || token === "--dereference") {
+    return `${token} is not allowed (symlink follow)`
+  }
+  if (token.startsWith("--")) {
+    return `flag ${token} is not in the allowed set (${LS_LONG_FLAGS.join(" ")}; short groups of ${LS_SHORT_FLAG_LETTERS})`
+  }
+  if (/^-[A-Za-z0-9]+$/.test(token)) {
+    for (const letter of token.slice(1)) {
+      if (!LS_SHORT_FLAG_LETTERS.includes(letter)) {
+        return `flag -${letter} is not allowed (allowed letters: ${LS_SHORT_FLAG_LETTERS})`
+      }
+    }
+    return null
+  }
+  return `flag ${token} is not allowed`
+}
+
+/**
+ * Validate a `sensitive_shell` call into an executable plan. Pure: no spawn, no
+ * permission. Path arguments go through the SAME lexical/symlink/realpath/
+ * containment pipeline as `sensitive_read`; argv is a string array and never a
+ * command line. A refusal here happens before any permission assert or spawn.
+ */
+export function buildSensitiveShell(input, settings = {}) {
+  const args = input?.args
+  if (!Array.isArray(args) || args.length === 0 || args.some((arg) => typeof arg !== "string")) {
+    return shellRefuse("bad_args", `expected array, e.g. ${SHELL_USAGE}`)
+  }
+  if (args.some((arg) => arg.includes("\u0000"))) {
+    return shellRefuse("bad_args", "argument contains NUL")
+  }
+
+  const workspaceRoot = settings.shellRoot || SHELL_ROOT
+  const roots =
+    Array.isArray(settings.roots) && settings.roots.length > 0 ? settings.roots : [workspaceRoot]
+  const rawCwd = typeof input?.cwd === "string" ? input.cwd.trim() : ""
+  const cwdTarget = resolveSensitiveTarget(rawCwd === "" ? workspaceRoot : rawCwd, [workspaceRoot])
+  if (!cwdTarget.ok) {
+    return shellRefuse(
+      "cwd_rejected",
+      `refusing cwd (${cwdTarget.code}); it must resolve under ${workspaceRoot}`,
+    )
+  }
+  if (!cwdTarget.isDirectory) {
+    return shellRefuse("cwd_rejected", `cwd must be a directory: ${cwdTarget.realpath}`)
+  }
+
+  const head = args[0]
+  if (head === "git") {
+    if (args[1] !== "status") {
+      return shellRefuse("not_allowed", `only "git status" is allowed; expected ${SHELL_USAGE}`)
+    }
+    const flags = []
+    for (const token of args.slice(2)) {
+      if (!GIT_STATUS_FLAGS.includes(token)) {
+        return shellRefuse(
+          "flag_rejected",
+          `git status argument ${token} is not allowed (${GIT_STATUS_FLAGS.join(" ")})`,
+        )
+      }
+      flags.push(token)
+    }
+    return {
+      ok: true,
+      program: "git",
+      // Model input can never inject git global options: they are fixed here.
+      argv: ["-c", "safe.directory=*", "--no-optional-locks", "status", ...flags],
+      display: ["git", "status", ...flags].join(" "),
+      head: "git status",
+      cwd: cwdTarget.realpath,
+    }
+  }
+  if (head !== "ls") {
+    return shellRefuse("not_allowed", `only ls and "git status" are allowed; expected ${SHELL_USAGE}`)
+  }
+
+  const flags = []
+  const targets = []
+  let afterSeparator = false
+  for (const token of args.slice(1)) {
+    if (!afterSeparator && token === "--") {
+      afterSeparator = true
+      continue
+    }
+    if (!afterSeparator && token.length > 1 && token.startsWith("-")) {
+      const issue = lsFlagError(token)
+      if (issue) return shellRefuse("flag_rejected", issue)
+      flags.push(token)
+      continue
+    }
+    targets.push(token)
+  }
+
+  const resolvedTargets = []
+  for (const raw of targets) {
+    const lexical = lexicalPathError(raw)
+    if (lexical) return shellRefuse("path_rejected", `refusing ls target (${lexical})`)
+    const resolved = resolveSensitiveTarget(resolve(cwdTarget.realpath, raw), roots)
+    if (!resolved.ok) {
+      return shellRefuse(
+        resolved.code,
+        `refusing ls target ${raw}: ${resolved.message.replace(/^sensitive gate: /, "")}`,
+      )
+    }
+    resolvedTargets.push(resolved.realpath)
+  }
+
+  return {
+    ok: true,
+    program: "ls",
+    argv: [...flags, ...(resolvedTargets.length > 0 ? ["--", ...resolvedTargets] : [])],
+    display: ["ls", ...flags, ...resolvedTargets].join(" "),
+    head: flags.length > 0 ? `ls ${flags[0]}` : "ls",
+    cwd: cwdTarget.realpath,
+  }
+}
+
+/** Minimal child environment: nothing the shell could read a policy out of. */
+export function shellEnv(env = process.env) {
+  const out = { LC_ALL: "C" }
+  out.PATH = envValue(env, "PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+  const home = envValue(env, "HOME")
+  if (home) out.HOME = home
+  return out
+}
+
+/** 12-hex argv digest: the audit row never carries a model-authored command. */
+export function digestArgv(argv) {
+  const list = Array.isArray(argv) ? argv.map((item) => String(item)) : []
+  return createHash("sha256").update(list.join("\u0000"), "utf8").digest("hex").slice(0, 12)
+}
+
+export function shellAuditRule(plan, exit) {
+  return `sensitive_shell:${plan?.head ?? "?"}:${exit} argv_sha256=${digestArgv(plan?.argv)}`
+}
+
+/**
+ * Spawn an already-validated plan: argument array, `shell: false`, minimal env,
+ * SIGKILL on timeout. stdout/stderr are labelled, the full text is redacted
+ * through the gate engine, then sliced. A non-zero exit is a normal result; a
+ * spawn failure or timeout is a shaped error.
+ */
+export function executeSensitiveShell(plan, deps = {}) {
+  if (!plan || plan.ok !== true) return plan ?? shellRefuse("bad_plan", "no plan")
+  const spawn = typeof deps.spawn === "function" ? deps.spawn : spawnSync
+  const timeoutMs = Math.max(1, deps.timeoutMs ?? SHELL_TIMEOUT_MS)
+
+  let result
+  try {
+    result = spawn(plan.program, plan.argv, {
+      cwd: plan.cwd,
+      env: shellEnv(deps.env ?? process.env),
+      shell: false,
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: SHELL_MAX_OUTPUT,
+      encoding: "utf8",
+      windowsHide: true,
+    })
+  } catch (error) {
+    return shellRefuse(
+      "spawn_failed",
+      `could not start ${plan.program} (${String(error?.code ?? error)})`,
+    )
+  }
+
+  if (result?.error) {
+    const code = result.error.code
+    if (code === "ETIMEDOUT") return shellRefuse("timeout", `command timed out after ${timeoutMs}ms`)
+    if (code === "ENOENT") return shellRefuse("missing_binary", `${plan.program} is not available`)
+    if (code === "ENOBUFS") {
+      return shellRefuse("too_much_output", "command produced too much output; narrow the listing")
+    }
+    return shellRefuse(
+      "spawn_failed",
+      `${plan.program} failed (${String(code ?? result.error.message ?? result.error)})`,
+    )
+  }
+  if (typeof result?.signal === "string") {
+    return shellRefuse("killed", `${plan.program} was terminated (${result.signal})`)
+  }
+
+  const status = Number.isInteger(result?.status) ? result.status : Number(result?.status ?? 0)
+  const stderr = String(result?.stderr ?? "").replace(/\n+$/, "")
+  const stdout = String(result?.stdout ?? "").replace(/\n+$/, "")
+  const body = [`stderr:\n${stderr}`, `stdout:\n${stdout}`].join("\n\n")
+  const header = `sensitive_shell: ${plan.display} (cwd: ${plan.cwd}) exit ${status}`
+  const redacted = redactText(`${header}\n\n${body}`, {
+    engine: deps.engine,
+    tokenService: deps.tokenService,
+    ipAllowlist: deps.ipAllowlist,
+  })
+  const sliced = sliceRenderedText(redacted.text, {
+    pageLines: deps.pageLines ?? PAGE_MAX_LINES,
+    pageBytes: deps.pageBytes ?? PAGE_MAX_BYTES,
+  })
+  return {
+    ok: true,
+    exit: status,
+    head: plan.head,
+    display: plan.display,
+    text: sliced.text,
+    decisions: redacted.decisions,
+    bytes: Buffer.byteLength(body, "utf8"),
+    clamped: sliced.clamped === true,
+  }
+}
+
+function sqlRefuse(code, message) {
+  return { ok: false, phase: "refused", code, message: `sqlgate: ${message}` }
+}
+
+function sqlGateServiceError(code, klass) {
+  return {
+    ok: false,
+    phase: "service",
+    code,
+    class: klass,
+    text:
+      `sqlgate error ${code} (${klass})\n` +
+      "The SQL gate refused or failed the query; the SQL text, service message and rows are not echoed.",
+  }
+}
+
+export function sqlGateConfig(env = process.env) {
+  const aliases = []
+  for (const raw of (envValue(env, "SQLGATE_ALIASES") ?? "").split(",")) {
+    const alias = raw.trim()
+    if (alias !== "" && !aliases.includes(alias)) aliases.push(alias)
+  }
+  return Object.freeze({
+    // Unset is a refusal, not a silent loopback default: the hardened profile
+    // only reaches the gate over the compose network (http://sql-gate:3000).
+    url: envValue(env, "SQLGATE_URL"),
+    aliases: Object.freeze(aliases),
+    timeoutMs: positiveInt(envValue(env, "HARNESS_SQLGATE_TIMEOUT_MS"), SQLGATE_TIMEOUT_MS),
+  })
+}
+
+/** Pure pre-flight: checks that must pass before permission assert and fetch. */
+export function sqlGatePreflight(input, config) {
+  if (!config?.url) {
+    return sqlRefuse(
+      "no_url",
+      `SQLGATE_URL is not set; the SQL gate is unavailable (compose: ${SQLGATE_DEFAULT_URL})`,
+    )
+  }
+  const aliases = Array.isArray(config.aliases) ? config.aliases : []
+  if (aliases.length === 0) {
+    return sqlRefuse("no_aliases", "no SQL aliases configured; set SQLGATE_ALIASES in .env.harden")
+  }
+  const alias = typeof input?.alias === "string" ? input.alias.trim() : ""
+  if (alias === "") return sqlRefuse("alias_rejected", "alias is required")
+  if (!aliases.includes(alias)) {
+    return sqlRefuse(
+      "alias_rejected",
+      `alias ${JSON.stringify(alias)} is not allowed (allowed: ${aliases.join(", ")})`,
+    )
+  }
+  const sql = typeof input?.sql === "string" ? input.sql : ""
+  if (sql.trim() === "") return sqlRefuse("sql_rejected", "sql is required")
+  if (sql.length > SQLGATE_MAX_SQL_CHARS) {
+    return sqlRefuse("sql_rejected", `sql is longer than ${SQLGATE_MAX_SQL_CHARS} characters`)
+  }
+  return { ok: true, alias, sql }
+}
+
+/**
+ * POST the validated query and map the service contract.
+ *
+ * Rows arrive ALREADY REDACTED by the service (same engine, same token key), so
+ * they are passed through verbatim: re-running the gate here would re-tokenize
+ * nothing but would burn tokens on placeholder-shaped text and blur which layer
+ * produced a decision. The service caps rows; the slice is only a final hard
+ * bound on the wire payload.
+ */
+export async function runSqlGateQuery(plan, deps = {}) {
+  const fetchFn = typeof deps.fetch === "function" ? deps.fetch : globalThis.fetch
+  if (typeof fetchFn !== "function") return sqlGateServiceError("no_fetch", "transport")
+  const timeoutMs = Math.max(1, deps.timeoutMs ?? SQLGATE_TIMEOUT_MS)
+  const url = `${String(deps.url ?? "").replace(/\/+$/, "")}/query`
+
+  let response
+  try {
+    const signal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined
+    response = await fetchFn(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ alias: plan.alias, sql: plan.sql }),
+      signal,
+    })
+  } catch (error) {
+    const name = String(error?.name ?? "")
+    if (name === "TimeoutError" || name === "AbortError") {
+      return sqlGateServiceError("timeout", "client")
+    }
+    return sqlGateServiceError("transport", "network")
+  }
+
+  let payload
+  try {
+    payload = await response.json()
+  } catch {
+    const status = Number(response?.status)
+    if (Number.isFinite(status) && status > 0 && response?.ok !== true) {
+      return sqlGateServiceError("http_error", `http_${status}`)
+    }
+    return sqlGateServiceError("bad_response", "protocol")
+  }
+  if (!payload || typeof payload !== "object") {
+    return sqlGateServiceError("bad_response", "protocol")
+  }
+
+  if (payload.ok !== true) {
+    const error = payload.error && typeof payload.error === "object" ? payload.error : {}
+    // The service is trusted for redaction but not for literal output: a
+    // hostile/misbehaving service could hide row data inside code/class
+    // strings. Only rigid shapes are echoed; everything else is substituted.
+    const code = /^[A-Z0-9_]{1,48}$/.test(error.code) ? error.code : "sqlgate_error"
+    const klass = SQLGATE_ERROR_CLASSES.has(error.class) ? error.class : "unknown"
+    return sqlGateServiceError(code, klass)
+  }
+
+  const rows = Array.isArray(payload.rows) ? payload.rows : []
+  const rowCount = Number.isFinite(Number(payload.rowCount)) ? Number(payload.rowCount) : rows.length
+  const truncated = payload.truncated === true
+  const text = JSON.stringify({ rowCount, truncated, rows }, null, 2)
+  const sliced = sliceRenderedText(text, {
+    pageLines: deps.pageLines ?? PAGE_MAX_LINES,
+    pageBytes: deps.pageBytes ?? PAGE_MAX_BYTES,
+  })
+  return {
+    ok: true,
+    rowCount,
+    truncated,
+    text: sliced.text,
+    bytes: Buffer.byteLength(text, "utf8"),
+    clamped: sliced.clamped === true,
+  }
+}
+
+
+/**
  * One audit row per invocation (so a zero-redaction read is still visible) plus
  * one row per redaction decision. Raw content never reaches the journal: the
  * synthetic row carries the tool, the realpath and the byte count in its rule
  * field, and decisions carry value_hmac only (AuditLog's fixed shape).
+ *
+ * `seam`/`rule` are overridable so `sqlgate` (seam `sqlgate:<alias>`) and
+ * `sensitive_shell` (argv digest, never the command) keep their own rule shape.
  *
  * Audit is detective: a failing journal logs a warning and the sanitised result
  * is still returned (same posture as pii-plugin's seams).
  */
 export function recordGateAudit(audit, params, warn = () => {}) {
   if (!audit || typeof audit.record !== "function") return 0
+  const seam = params.seam ?? "sensitive_gate"
   const context = {
     sessionId: params.sessionId,
-    seam: "sensitive_gate",
+    seam,
     keyId: params.keyId,
   }
   let written = 0
@@ -576,14 +1003,16 @@ export function recordGateAudit(audit, params, warn = () => {}) {
       { entity_type: "SENSITIVE_GATE", token: null, raw: "", decision: "keep" },
       {
         ...context,
-        rule: `sensitive_gate:${params.tool}:${params.realpath} (title: ${params.path}) ${params.bytes}B`,
+        rule:
+          params.rule ??
+          `sensitive_gate:${params.tool}:${params.realpath} (title: ${params.path}) ${params.bytes}B`,
         decisionOverride: "keep",
       },
     )
     written += 1
     const decisions = params.decisions ?? []
     if (decisions.length > 0) {
-      const batchContext = { ...context, rule: `sensitive_gate:${params.tool}` }
+      const batchContext = { ...context, rule: `${seam}:${params.tool}` }
       if (typeof audit.recordBatch === "function") {
         audit.recordBatch(decisions, batchContext)
       } else {

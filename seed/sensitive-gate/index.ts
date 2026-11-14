@@ -30,12 +30,19 @@ import { fallbackEngine, loadPatternEngine } from "../pii-plugin/patterns.ts"
 import { createTokenService } from "../pii-plugin/tokenize.ts"
 import { getVaultStore } from "../pii-plugin/vault.ts"
 import {
+  buildSensitiveShell,
+  digestArgv,
+  executeSensitiveShell,
   gateConfig,
   recordGateAudit,
   renderSensitiveTarget,
   resolveSensitiveTarget,
   runSensitiveSearch,
+  runSqlGateQuery,
   sensitiveGateEnabled,
+  shellAuditRule,
+  sqlGateConfig,
+  sqlGatePreflight,
 } from "./gate.ts"
 
 /** Diagnostics: same env-selected sink as pii-plugin, but its own prefix. */
@@ -186,6 +193,36 @@ const SEARCH_INPUT = {
   additionalProperties: false,
 }
 
+const SQLGATE_INPUT = {
+  type: "object",
+  properties: {
+    alias: {
+      type: "string",
+      description: "Configured SQL alias (must appear in SQLGATE_ALIASES); exact match.",
+    },
+    sql: { type: "string", description: "One read-only SQL statement; the service enforces policy." },
+  },
+  required: ["alias", "sql"],
+  additionalProperties: false,
+}
+
+const SHELL_INPUT = {
+  type: "object",
+  properties: {
+    args: {
+      type: "array",
+      items: { type: "string" },
+      description: 'Argument array, never a command string: ["ls","-la","/workspace"] or ["git","status","--porcelain"].',
+    },
+    cwd: {
+      type: "string",
+      description: "Working directory under /workspace; defaults to /workspace.",
+    },
+  },
+  required: ["args"],
+  additionalProperties: false,
+}
+
 const READ_OUTPUT = {
   type: "object",
   properties: {
@@ -307,6 +344,138 @@ function searchExecute(ctx, input, context) {
   })
 }
 
+function sqlgateExecute(ctx, input, context) {
+  return Effect.gen(function* () {
+    if (!sensitiveGateEnabled()) {
+      return yield* refusal("PII redaction off; sensitive gate disabled")
+    }
+    const config = sqlGateConfig()
+    const plan = sqlGatePreflight(input, config)
+    if (!plan.ok) return yield* refusal(plan.message)
+
+    yield* ctx.permission.assert(permissionInput(context, "sqlgate", plan.alias))
+
+    const settings = gateConfig()
+    const runtime = yield* Effect.promise(() => gateRuntime())
+    const result = yield* Effect.promise(() =>
+      runSqlGateQuery(plan, {
+        url: config.url,
+        timeoutMs: config.timeoutMs,
+        pageLines: settings.pageLines,
+        pageBytes: settings.pageBytes,
+      }),
+    )
+    const title = `sqlgate:${plan.alias}`
+    if (!result.ok) {
+      recordGateAudit(
+        runtime.audit,
+        {
+          tool: "sqlgate",
+          seam: "sqlgate",
+          realpath: title,
+          path: title,
+          bytes: 0,
+          decisions: [],
+          sessionId: context.sessionID === undefined ? undefined : String(context.sessionID),
+          keyId: runtime.vault?.keyId,
+          rule: `sqlgate:${plan.alias} error ${result.code} (${result.class})`,
+        },
+        auditWarning,
+      )
+      log(`sqlgate ${plan.alias} error ${result.code} (${result.class})`)
+      return {
+        output: { title, text: result.text },
+        content: result.text,
+        metadata: { title, error: result.code, class: result.class, redactions: 0 },
+      }
+    }
+
+    recordGateAudit(
+      runtime.audit,
+      {
+        tool: "sqlgate",
+        seam: "sqlgate",
+        realpath: title,
+        path: title,
+        bytes: result.bytes,
+        decisions: [],
+        sessionId: context.sessionID === undefined ? undefined : String(context.sessionID),
+        keyId: runtime.vault?.keyId,
+        rule: `sqlgate:${plan.alias} rows=${result.rowCount} truncated=${result.truncated}`,
+      },
+      auditWarning,
+    )
+    log(`sqlgate ${plan.alias} rows=${result.rowCount} truncated=${result.truncated}`)
+    return {
+      output: { title, text: result.text },
+      content: result.text,
+      metadata: {
+        title,
+        rowCount: result.rowCount,
+        truncated: result.truncated,
+        clamped: result.clamped === true,
+        redactions: 0,
+      },
+    }
+  })
+}
+
+function shellExecute(ctx, input, context) {
+  return Effect.gen(function* () {
+    if (!sensitiveGateEnabled()) {
+      return yield* refusal("PII redaction off; sensitive gate disabled")
+    }
+    const settings = gateConfig()
+    const plan = buildSensitiveShell(input, {
+      roots: settings.roots,
+      shellRoot: settings.shellRoot,
+    })
+    if (!plan.ok) return yield* refusal(plan.message)
+
+    yield* ctx.permission.assert(
+      permissionInput(context, "sensitive_shell", plan.display.slice(0, 300)),
+    )
+
+    const runtime = yield* Effect.promise(() => gateRuntime())
+    const result = executeSensitiveShell(plan, {
+      ...sensitiveDeps(runtime, settings),
+      timeoutMs: settings.shellTimeoutMs,
+      pageLines: settings.pageLines,
+      pageBytes: settings.pageBytes,
+    })
+    if (!result.ok) return yield* refusal(result.message)
+
+    recordGateAudit(
+      runtime.audit,
+      {
+        tool: "sensitive_shell",
+        seam: "sensitive_shell",
+        realpath: `sensitive_shell:${plan.head}`,
+        path: plan.head,
+        bytes: result.bytes,
+        decisions: result.decisions,
+        sessionId: context.sessionID === undefined ? undefined : String(context.sessionID),
+        keyId: runtime.vault?.keyId,
+        rule: shellAuditRule(plan, result.exit),
+      },
+      auditWarning,
+    )
+    log(`${shellAuditRule(plan, result.exit)} bytes=${result.bytes} redactions=${result.decisions.length}`)
+    return {
+      output: { title: plan.display, text: result.text },
+      content: result.text,
+      metadata: {
+        title: plan.display,
+        exit: result.exit,
+        bytes: result.bytes,
+        redactions: result.decisions.length,
+        clamped: result.clamped === true,
+        argv_sha256: digestArgv(plan.argv),
+      },
+    }
+  })
+}
+
 export default {
   id: "harness-sensitive-gate",
   effect: (ctx) =>
@@ -338,7 +507,36 @@ export default {
           options: { permission: "sensitive_search", codemode: false },
           execute: (input, context) => searchExecute(ctx, input, context),
         })
+        editor.add({
+          name: "sqlgate",
+          description:
+            "Run one read-only SQL statement against a configured alias through the SQL gate service. " +
+            "Alias must be in SQLGATE_ALIASES; SQLGATE_URL must be set (compose: http://sql-gate:3000). " +
+            "Rows arrive already redacted by the service (detected values are tokens) and are returned verbatim. " +
+            "A service refusal comes back as `sqlgate error <code> (<class>)` with no message body. " +
+            "PII redaction must be on (HARNESS_PII_MODE is not off).",
+          input: SQLGATE_INPUT,
+          output: READ_OUTPUT,
+          options: { permission: "sqlgate", codemode: false },
+          execute: (input, context) => sqlgateExecute(ctx, input, context),
+        })
+        editor.add({
+          name: "sensitive_shell",
+          description:
+            "Run `ls` or `git status` over /workspace through the PII gate. " +
+            'args is an ARRAY, never a command string: ["ls","-la","/workspace"] or ["git","status","--porcelain"]. ' +
+            "Only documented ls flags (a A l h 1 d R t r S i F, --color=never, --full-time) and git status flags " +
+            "(--porcelain --short --long -b -u -uno -unormal -uall) are accepted; symlink-following ls and every other " +
+            "command are refused. Targets must resolve under the read roots and cwd under /workspace. " +
+            "Output is redacted before it leaves the tool; the exit code is reported as a normal result.",
+          input: SHELL_INPUT,
+          output: READ_OUTPUT,
+          options: { permission: "sensitive_shell", codemode: false },
+          execute: (input, context) => shellExecute(ctx, input, context),
+        })
       })
-      log("tools sensitive_read and sensitive_search registered (runtime builds on first call)")
+      log(
+        "tools sensitive_read, sensitive_search, sqlgate and sensitive_shell registered (runtime builds on first call)",
+      )
     }),
 }

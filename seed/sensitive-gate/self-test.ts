@@ -29,13 +29,22 @@ import { createTokenService } from "../pii-plugin/tokenize.ts"
 import { VaultStore } from "../pii-plugin/vault.ts"
 import {
   buildSearchFlags,
+  buildSensitiveShell,
+  digestArgv,
+  executeSensitiveShell,
   gateConfig,
   pageText,
   recordGateAudit,
   renderSensitiveTarget,
   resolveSensitiveTarget,
   runSensitiveSearch,
+  runSqlGateQuery,
   sensitiveGateEnabled,
+  shellAuditRule,
+  sliceRenderedText,
+  sqlGateConfig,
+  sqlGatePreflight,
+  SQLGATE_DEFAULT_URL,
 } from "./gate.ts"
 
 let checks = 0
@@ -98,6 +107,22 @@ async function main() {
   const canaryText = `Name line\nReach ${EMAIL} or ${PHONE}\nLast line\n`
   writeFileSync(canaryFile, canaryText)
   const canary = target(canaryFile, [root])
+
+  // Test seam: the read roots and the shell cwd root both point at the temp
+  // tree (`/workspace` in the image is just a mount).
+  function shellSettings(overrides = {}) {
+    return {
+      roots: [root],
+      shellRoot: root,
+      pageLines: 2000,
+      pageBytes: 50 * 1024,
+      timeoutMs: 5000,
+      engine,
+      tokenService,
+      ipAllowlist: [],
+      ...overrides,
+    }
+  }
 
   await check("read redacts email and phone through the pattern engine", () => {
     const result = renderSensitiveTarget(canary, {}, deps({ roots: [root] }))
@@ -441,6 +466,316 @@ async function main() {
     assert.equal(written, 0)
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /audit append failed/)
+  })
+
+  await check("sqlgate: alias allowlist and config refusals are shaped", () => {
+    const empty = sqlGateConfig({})
+    assert.deepEqual([...empty.aliases], [])
+    assert.equal(empty.url, undefined)
+    assert.equal(sqlGatePreflight({ alias: "sales", sql: "select 1" }, empty).code, "no_url")
+
+    const noAliases = sqlGateConfig({ SQLGATE_URL: SQLGATE_DEFAULT_URL })
+    const missing = sqlGatePreflight({ alias: "sales", sql: "select 1" }, noAliases)
+    assert.equal(missing.code, "no_aliases")
+    assert.match(missing.message, /SQLGATE_ALIASES/)
+
+    const config = sqlGateConfig({
+      SQLGATE_URL: "http://sql-gate:3000/",
+      SQLGATE_ALIASES: " sales , ops,,sales ",
+      HARNESS_SQLGATE_TIMEOUT_MS: "1234",
+    })
+    assert.deepEqual([...config.aliases], ["sales", "ops"])
+    assert.equal(config.timeoutMs, 1234)
+    assert.equal(sqlGatePreflight({ alias: "other", sql: "select 1" }, config).code, "alias_rejected")
+    assert.equal(sqlGatePreflight({ alias: "sales", sql: "   " }, config).code, "sql_rejected")
+    assert.equal(sqlGatePreflight({ alias: "sales", sql: "select 1" }, config).ok, true)
+  })
+
+  await check("sqlgate: redacted rows pass through verbatim; errors never echo a body", async () => {
+    const rows = [{ email: "EMAIL_ABCDEF012345" }, { email: "PHONE_ABCDEF012345" }]
+    const calls = []
+    const fetchOk = (url, init) => {
+      calls.push({ url, init })
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, rowCount: 2, truncated: false, rows }),
+      })
+    }
+    const plan = sqlGatePreflight(
+      { alias: "sales", sql: "select email, phone from contacts" },
+      { url: SQLGATE_DEFAULT_URL, aliases: ["sales"] },
+    )
+    assert.equal(plan.ok, true, plan.message)
+    const result = await runSqlGateQuery(plan, {
+      url: SQLGATE_DEFAULT_URL,
+      fetch: fetchOk,
+      pageLines: 2000,
+      pageBytes: 50 * 1024,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.rowCount, 2)
+    assert.equal(result.truncated, false)
+    // Pass-through, not re-redaction: the payload is byte-identical JSON.
+    assert.deepEqual(JSON.parse(result.text), { rowCount: 2, truncated: false, rows })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, `${SQLGATE_DEFAULT_URL}/query`)
+    assert.equal(calls[0].init.method, "POST")
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      alias: "sales",
+      sql: "select email, phone from contacts",
+    })
+
+    const fetchErr = () =>
+      Promise.resolve({
+        ok: false,
+        status: 400,
+        json: async () => ({
+          ok: false,
+          error: { code: "SQL_POLICY", class: "policy" },
+          message: "SELECT * FROM secret_table",
+        }),
+      })
+    const refused = await runSqlGateQuery(plan, { url: SQLGATE_DEFAULT_URL, fetch: fetchErr })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.code, "SQL_POLICY")
+    assert.equal(refused.class, "policy")
+    assert.match(refused.text, /^sqlgate error SQL_POLICY \(policy\)/)
+    assert.equal(refused.text.includes("SELECT * FROM secret_table"), false)
+  })
+
+  await check("sqlgate: hostile service strings in code/class are substituted", async () => {
+    const plan = sqlGatePreflight(
+      { alias: "sales", sql: "select 1" },
+      { url: SQLGATE_DEFAULT_URL, aliases: ["sales"] },
+    )
+    // A misbehaving service could hide row data inside code/class strings.
+    const canary = "row-value@example.com"
+    const fetchHostile = () =>
+      Promise.resolve({
+        ok: false,
+        status: 200,
+        json: async () => ({
+          ok: false,
+          error: { code: `oops ${canary}`, class: `leak ${canary}` },
+        }),
+      })
+    const result = await runSqlGateQuery(plan, { url: SQLGATE_DEFAULT_URL, fetch: fetchHostile })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, "sqlgate_error")
+    assert.equal(result.class, "unknown")
+    assert.equal(result.text.includes(canary), false)
+  })
+
+  await check("sqlgate: timeout is a shaped error and output is hard-capped", async () => {
+    const plan = sqlGatePreflight(
+      { alias: "sales", sql: "select 1" },
+      { url: SQLGATE_DEFAULT_URL, aliases: ["sales"] },
+    )
+    const timeoutFetch = () =>
+      Promise.reject(Object.assign(new Error("timed out"), { name: "TimeoutError" }))
+    const timedOut = await runSqlGateQuery(plan, { url: SQLGATE_DEFAULT_URL, fetch: timeoutFetch })
+    assert.equal(timedOut.ok, false)
+    assert.equal(timedOut.code, "timeout")
+    assert.match(timedOut.text, /sqlgate error timeout \(client\)/)
+
+    const bigRows = Array.from({ length: 300 }, (_, index) => ({ v: `${index}:${"x".repeat(500)}` }))
+    const fetchBig = () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, rowCount: bigRows.length, truncated: false, rows: bigRows }),
+      })
+    const capped = await runSqlGateQuery(plan, {
+      url: SQLGATE_DEFAULT_URL,
+      fetch: fetchBig,
+      pageLines: 2000,
+      pageBytes: 50 * 1024,
+    })
+    assert.equal(capped.ok, true)
+    assert.equal(capped.clamped, true)
+    assert.match(capped.text, /truncated: \d+ more line\(s\)/)
+    assert.equal(Buffer.byteLength(capped.text, "utf8") <= 50 * 1024 + 256, true)
+  })
+
+  await check("sensitive_shell: args must be an array, never a command string", () => {
+    const settings = shellSettings()
+    for (const args of ["ls -la", [], ["ls", 5], [null]]) {
+      const refused = buildSensitiveShell({ args }, settings)
+      assert.equal(refused.ok, false, JSON.stringify(args))
+      assert.equal(refused.code, "bad_args")
+    }
+    assert.match(
+      buildSensitiveShell({ args: "ls -la" }, settings).message,
+      /expected array, e\.g\. \["ls","-la","\/workspace"\]/,
+    )
+  })
+
+  await check("sensitive_shell: command and flag allowlist refusals", () => {
+    const settings = shellSettings()
+    for (const args of [
+      ["rm", "-rf", "/"],
+      ["git", "log"],
+      ["git", "diff"],
+      ["git", "status", "--porcelain", "-c", "x"],
+      ["ls", "-L"],
+      ["ls", "--dereference"],
+      ["ls", "--all"],
+      ["ls", "-lZ"],
+    ]) {
+      const refused = buildSensitiveShell({ args }, settings)
+      assert.equal(refused.ok, false, args.join(" "))
+      assert.equal(["not_allowed", "flag_rejected"].includes(refused.code), true, refused.code)
+    }
+
+    const ls = buildSensitiveShell(
+      { args: ["ls", "-la", "-h", "--color=never", root] },
+      settings,
+    )
+    assert.equal(ls.ok, true, ls.message)
+    assert.deepEqual(ls.argv.slice(0, 4), ["-la", "-h", "--color=never", "--"])
+
+    const git = buildSensitiveShell({ args: ["git", "status", "--porcelain", "-b", "-uall"] }, settings)
+    assert.equal(git.ok, true, git.message)
+    // Server-side global options: model input cannot inject them.
+    assert.deepEqual(git.argv, [
+      "-c",
+      "safe.directory=*",
+      "--no-optional-locks",
+      "status",
+      "--porcelain",
+      "-b",
+      "-uall",
+    ])
+    assert.equal(git.head, "git status")
+  })
+
+  await check("sensitive_shell: target and cwd containment reuse the read pipeline", () => {
+    const settings = shellSettings()
+    assert.equal(buildSensitiveShell({ args: ["ls", outside] }, settings).code, "outside_roots")
+    assert.equal(
+      buildSensitiveShell({ args: ["ls", `${root}/../${outside.split("/").pop()}`] }, settings).code,
+      "path_rejected",
+    )
+    const escape = join(root, "escape-link")
+    symlinkSync(outside, escape)
+    assert.equal(buildSensitiveShell({ args: ["ls", escape] }, settings).code, "symlink")
+    assert.equal(buildSensitiveShell({ args: ["ls"], cwd: outside }, settings).code, "cwd_rejected")
+    assert.equal(
+      buildSensitiveShell({ args: ["ls"], cwd: join(root, "missing-dir") }, settings).code,
+      "cwd_rejected",
+    )
+    assert.equal(buildSensitiveShell({ args: ["ls"] }, settings).ok, true)
+  })
+
+  await check("sensitive_shell: output is redacted, labelled, and exit code is a result", () => {
+    const settings = shellSettings()
+    const captured = []
+    const spawn = (program, argv, options) => {
+      captured.push({ program, argv, options })
+      return {
+        status: 0,
+        stdout: `-rw-r--r-- 1 u u 10 Jan 1 00:00 ${EMAIL}.txt\n`,
+        stderr: "ls: cannot access 'nope': No such file or directory\n",
+      }
+    }
+    const plan = buildSensitiveShell({ args: ["ls", "-l"] }, settings)
+    assert.equal(plan.ok, true, plan.message)
+    const result = executeSensitiveShell(plan, { ...settings, spawn })
+    assert.equal(result.ok, true, result.message)
+    assert.match(result.text, /EMAIL_[0-9A-F]{12}/)
+    assert.equal(result.text.includes(EMAIL), false)
+    assert.match(result.text, /exit 0/)
+    assert.match(result.text, /stderr:\n/)
+    assert.match(result.text, /stdout:\n/)
+    // stderr is labelled first.
+    assert.equal(result.text.indexOf("stderr:") < result.text.indexOf("stdout:"), true)
+    // Non-zero exit stays a normal result, reported in the header.
+    const failedSpawn = () => ({ status: 2, stdout: "", stderr: "ls: nope\n" })
+    const failed = executeSensitiveShell(plan, { ...settings, spawn: failedSpawn })
+    assert.equal(failed.ok, true)
+    assert.equal(failed.exit, 2)
+    assert.match(failed.text, /exit 2/)
+    assert.equal(captured.length, 1)
+  })
+
+  await check("sensitive_shell: line/byte cap and timeout kill", () => {
+    const settings = shellSettings()
+    const manyLines = Array.from({ length: 3000 }, (_, index) => `line-${index}`).join("\n")
+    const bigSpawn = () => ({ status: 0, stdout: manyLines, stderr: "" })
+    const plan = buildSensitiveShell({ args: ["ls"] }, settings)
+    const capped = executeSensitiveShell(plan, { ...settings, spawn: bigSpawn })
+    assert.equal(capped.ok, true, capped.message)
+    assert.equal(capped.clamped, true)
+    assert.match(capped.text, /truncated: \d+ more line\(s\)/)
+    assert.equal(capped.text.split("\n").length <= 2001, true)
+
+    let seen = null
+    const timeoutSpawn = (program, argv, options) => {
+      seen = { program, argv, options }
+      return { status: null, stdout: "", stderr: "", error: { code: "ETIMEDOUT" } }
+    }
+    const timedOut = executeSensitiveShell(plan, { ...settings, spawn: timeoutSpawn, timeoutMs: 4321 })
+    assert.equal(timedOut.ok, false)
+    assert.equal(timedOut.code, "timeout")
+    assert.equal(seen.options.timeout, 4321)
+    assert.equal(seen.options.killSignal, "SIGKILL")
+    assert.equal(seen.options.shell, false)
+    assert.equal(Array.isArray(seen.argv), true)
+  })
+
+  await check("sensitive_shell: spawn uses a minimal env", () => {
+    const settings = shellSettings()
+    let seen = null
+    const spawn = (program, argv, options) => {
+      seen = options
+      return { status: 0, stdout: "", stderr: "" }
+    }
+    const plan = buildSensitiveShell({ args: ["ls"] }, settings)
+    const result = executeSensitiveShell(plan, {
+      ...settings,
+      spawn,
+      env: { PATH: "/usr/bin", HOME: "/home/u", LC_ALL: "en_US.UTF-8", AWS_SECRET_ACCESS_KEY: "x" },
+    })
+    assert.equal(result.ok, true, result.message)
+    assert.deepEqual(Object.keys(seen.env).sort(), ["HOME", "LC_ALL", "PATH"])
+    assert.equal(seen.env.LC_ALL, "C")
+    assert.equal(seen.env.AWS_SECRET_ACCESS_KEY, undefined)
+  })
+
+  await check("shell and sqlgate audit rules carry no raw command", () => {
+    const plan = buildSensitiveShell({ args: ["ls", "-la", root] }, shellSettings())
+    assert.equal(plan.ok, true, plan.message)
+    const rule = shellAuditRule(plan, 0)
+    assert.match(rule, /^sensitive_shell:ls -la:0 argv_sha256=[0-9a-f]{12}$/)
+    assert.equal(rule.includes(root), false)
+    assert.equal(digestArgv(plan.argv), rule.split("argv_sha256=")[1])
+
+    const rows = []
+    const audit = {
+      record: (decision, context) => rows.push({ decision, context }),
+      recordBatch: (decisions, context) => rows.push({ decisions, context }),
+    }
+    recordGateAudit(audit, {
+      tool: "sqlgate",
+      seam: "sqlgate",
+      realpath: "sqlgate:sales",
+      path: "sqlgate:sales",
+      bytes: 0,
+      decisions: [],
+      rule: "sqlgate:sales rows=1 truncated=false",
+    })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].context.seam, "sqlgate")
+    assert.equal(rows[0].context.rule, "sqlgate:sales rows=1 truncated=false")
+  })
+
+  await check("sliceRenderedText never emits a partial line", () => {
+    const sliced = sliceRenderedText("a\nb\nc", { pageLines: 2, pageBytes: 100 })
+    assert.equal(sliced.text, "a\nb\n(truncated: 1 more line(s); output capped at 2 lines / 100 bytes)")
+    const huge = sliceRenderedText("x".repeat(400), { pageLines: 2000, pageBytes: 100 })
+    assert.match(huge.text, /^\[line too long, 400 bytes; output truncated\]$/)
+    assert.equal(huge.text.includes("x".repeat(400)), false)
   })
 
   console.log(`\n${checks}/${checks} PASS`)
