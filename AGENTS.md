@@ -11,6 +11,12 @@ Before working on any task, read `codemap.md` to understand:
 
 For deep work on a specific folder, also read that folder's `codemap.md`.
 
+Before planning any change, complete the **Planning Surface Inventory** section at
+the end of `codemap.md`: every artifact class the plan touches pulls its listed
+build/release/verify consumers into plan scope, each with its own verification pass
+(a new image, compose file, deploy-bundle artifact or pinned knob puts
+`scripts/build-images.sh` and `scripts/release.sh` in scope by default).
+
 ## Cloned Dependency Source
 
 Read-only dependency source repositories are available under

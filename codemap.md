@@ -68,3 +68,32 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `extensions/preset-switcher/` | `preset-switcher` rail panel (1.6.2): manifest + `panel/index.html`/`main.js` (IIFE, no build); in-panel scrollable Model/Effort popovers, full live model catalog via the entrypoint-published `preset-switcher-models.json` snapshot. Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
 | `.opencode/skills/` | Project skills (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`) loaded by the orchestrator. |
 | `codemap.md` | This master entry point: repo-wide responsibility, design, flow, integration, and directory routing. |
+
+## Planning Surface Inventory — mandatory scope rule for plans
+
+Every plan must sweep this table before its file inventory is frozen: each artifact
+class the plan creates or changes pulls the listed scripts into scope, with its own
+verification pass. Added 2026-11-14 after the hardened-PII profile plan shipped
+without release-path scope — `build-images.sh`/`release.sh` were in no lane and no
+verification pass, so the third production image (`sql-gate`) and the hardened
+compose were never built, pinned, or shipped by the release pipeline. Script
+contracts live in `scripts/codemap.md`.
+
+| Artifact the plan touches | Also in scope (read the contract first) | Verification owed |
+|---|---|---|
+| `Dockerfile`, `docker/*.Dockerfile` (image definitions) | `scripts/build-images.sh` — one build entry per image; prints `HARNESS_IMAGE`/`HARNESS_PII_IMAGE` for `deploy/.env` | `build-images.sh <tag>` builds the new/changed image |
+| Compose file, new service, new env var | `docker-compose.pii.yml` contract, `.env.example` schema, `deploy/` bundle, `scripts/release.sh` cut list, `verify-stack.sh` gates | `release.sh --skip-verify` dry check sees the file |
+| `VERSION`, pins, `BUILD_*` args | `scripts/release.sh` `PINNED` list + its sed/grep pin lines, `build-images.sh` pin resolution, `.env.example`, `README.md` | `release.sh` pin-consistency greps pass |
+| `seed/*` (presets, skills, `pii-plugin`) | `Dockerfile` build steps, `entrypoint` seeding/registration, `verify-stack.sh` assertions | isolated verify gate |
+| `extensions/*` | `entrypoint` install + reload watch, `verify-stack.sh` | isolated verify gate |
+| Plugin/hook runtime behavior | `verify-stack.sh` mode-aware PII gate, plugin self-tests | e2e + self-test |
+
+Rules:
+
+1. A new image, compose file, deploy-bundle artifact, or pinned knob puts the
+   release scripts (`build-images.sh`, `release.sh`) into plan scope by default —
+   no exceptions, including "config-only" phases.
+2. Every lane's verification includes its delivery surface; runtime e2e never
+   substitutes for it.
+3. A plan's file inventory is complete only when it names the producer/consumer
+   scripts from this table for every artifact it touches.
