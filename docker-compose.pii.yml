@@ -21,6 +21,7 @@ services:
         BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.0}}
         BUILD_OPENCHAMBER_VERSION: ${BUILD_OPENCHAMBER_VERSION:-${OPENCHAMBER_VERSION:-2.7.1}}
         BUILD_OMO_SLIM_VERSION: ${BUILD_OMO_SLIM_VERSION:-${OMO_SLIM_VERSION:-3.0.7}}
+        BUILD_CHISLE_VERSION: ${BUILD_CHISLE_VERSION:-3.12.1}
         OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-my-preset-glm-skills}
         BUILD_BUN_VERSION: ${BUILD_BUN_VERSION:-${BUN_VERSION:-1.4.4}}
         BUILD_YQ_VERSION: ${BUILD_YQ_VERSION:-${YQ_VERSION:-4.54.3}}
@@ -57,6 +58,10 @@ services:
       # the Preset Switcher panel / /preset own the selection across restarts.
       # It also stays a build arg selecting the seed's baked preset.
       OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-}
+      # Chisle session-start mode (on|off). Empty/unset = upstream default (on):
+      # compression active from the first session. Set CHISLE_DEFAULT_MODE=off
+      # in .env to install everything but stay dormant until /chisle.
+      CHISLE_DEFAULT_MODE: ${CHISLE_DEFAULT_MODE:-}
       # Small model for session titles + background tasks (set in .env).
       # Without it OpenChamber tier-scans the session provider, which is
       # where `gpt-6-luna` came from.

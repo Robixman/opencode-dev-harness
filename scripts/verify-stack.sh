@@ -300,7 +300,7 @@ echo "== build-arg naming contract"
 # documented in .env.example, and carry the same default in both places. The
 # unprefixed pre-rename names stay accepted as fallbacks for one release, so
 # they are allowed inside the compose interpolation chain.
-BUILD_ONLY_ARGS="BUILD_OPENCODE_VERSION BUILD_OPENCHAMBER_VERSION BUILD_OMO_SLIM_VERSION BUILD_BUN_VERSION BUILD_YQ_VERSION BUILD_HARNESS_VERSION"
+BUILD_ONLY_ARGS="BUILD_OPENCODE_VERSION BUILD_OPENCHAMBER_VERSION BUILD_OMO_SLIM_VERSION BUILD_CHISLE_VERSION BUILD_BUN_VERSION BUILD_YQ_VERSION BUILD_HARNESS_VERSION"
 for _arg in $BUILD_ONLY_ARGS; do
   grep -q "^ARG ${_arg}=" Dockerfile || {
     echo "Dockerfile is missing ${_arg}" >&2; exit 1; }
@@ -359,6 +359,7 @@ compose exec -T --user harness "$SERVICE" sh -c '
   printf "openchamber:         %s\n" "$(openchamber --version)"
   printf "bun:                 %s\n" "$(bun --version)"
   printf "oh-my-opencode-slim: %s\n" "$(node -p "require(\"/usr/local/lib/node_modules/oh-my-opencode-slim/package.json\").version")"
+  printf "chisle:              %s\n" "$(node -p "require(\"/usr/local/lib/node_modules/chisle/package.json\").version")"
 '
 
 container_version="$(compose exec -T --user harness "$SERVICE" cat /opt/harness/VERSION 2>/dev/null || echo MISSING)"
@@ -387,9 +388,15 @@ compose exec -T --user harness "$SERVICE" sh -c '
   for s in research codebase-design diagnosing-bugs domain-modeling prototype tdd; do
     test -f "$HOME/.config/opencode/skills/$s/SKILL.md"
   done
+  # Chisle: v2 plugin layout (OpenCode major >= 2 -> plugins/chisle/), the
+  # always-on ruleset fence in the global AGENTS.md, and the /chisle skill.
+  test -f "$HOME/.config/opencode/plugins/chisle/index.js"
+  test -f "$HOME/.config/opencode/plugins/chisle/chisle-hooks/chisle-compress-output.js"
+  grep -q 'chisle-begin' "$HOME/.config/opencode/AGENTS.md"
+  test -f "$HOME/.config/opencode/skills/chisle/SKILL.md"
   test -d "$HOME/.config/openchamber"
 '
-echo "config seed present (presets: default-go + my-preset-glm-skills; user-level skills preinstalled)"
+echo "config seed present (presets: default-go + my-preset-glm-skills; user-level skills preinstalled; chisle ruleset + v2 plugin)"
 
 echo "== PII redaction (mode-aware)"
 pii_mode="$(compose exec -T --user harness "$SERVICE" sh -c 'printf %s "${HARNESS_PII_MODE:-enforce}"' 2>/dev/null || true)"
@@ -719,6 +726,9 @@ compose exec -T --user harness "$SERVICE" sh -c '
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
   jq -e ".presets[\"default-go\"] and .presets[\"my-preset-glm-skills\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
   test -f "$HOME/.config/opencode/skills/tdd/SKILL.md"
+  # Chisle files must survive recreation (entrypoint refresh re-applies them).
+  test -f "$HOME/.config/opencode/plugins/chisle/index.js"
+  grep -q 'chisle-begin' "$HOME/.config/opencode/AGENTS.md"
   test -d "$HOME/.config/openchamber"
 '
 echo "marker survived: $MARKER"
@@ -767,6 +777,13 @@ if ! grep -q 'seed/skills' Dockerfile ||
   exit 1
 fi
 echo "user-level skill preinstall present in the image seed"
+
+if ! grep -q 'chisle refresh' scripts/docker-entrypoint.sh ||
+  ! grep -q 'CHISLE_STATE_DIR' Dockerfile; then
+  echo "entrypoint/Dockerfile are missing the chisle refresh" >&2
+  exit 1
+fi
+echo "chisle refresh present (entrypoint re-runs the pinned installer; state dir off the config root)"
 
 if ! grep -q 'OMO_SLIM_PRESET runtime pin' scripts/docker-entrypoint.sh ||
   ! grep -q 'pinned preset selection to' scripts/docker-entrypoint.sh; then

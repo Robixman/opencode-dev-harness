@@ -12,6 +12,11 @@ FROM node:24-bookworm-slim
 ARG BUILD_OPENCODE_VERSION=2.3.0
 ARG BUILD_OPENCHAMBER_VERSION=2.7.1
 ARG BUILD_OMO_SLIM_VERSION=3.0.7
+# Chisle: always-on terse/YAGNI ruleset + skills + OpenCode v2 tool-output
+# compression plugin (native `Plugin.define` entrypoint, shipped upstream in
+# 3.12.0). Installed into the seed at build time; the entrypoint re-runs the
+# pinned installer on every start to refresh existing homes.
+ARG BUILD_CHISLE_VERSION=3.12.1
 ARG OMO_SLIM_PRESET=my-preset-glm-skills
 ARG BUILD_BUN_VERSION=1.4.4
 # mikefarah/yq: pinned single-binary YAML processor (jq-style syntax). The
@@ -98,6 +103,7 @@ RUN npm install --global --no-fund --no-audit \
       "@opencode/cli@${BUILD_OPENCODE_VERSION}" \
       "@openchamber/web@${BUILD_OPENCHAMBER_VERSION}" \
       "oh-my-opencode-slim@${BUILD_OMO_SLIM_VERSION}" \
+      "chisle@${BUILD_CHISLE_VERSION}" \
  && npm cache clean --force \
  && rm -rf /root/.npm /tmp/* /var/tmp/* \
  && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-baseline \
@@ -155,6 +161,10 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
        fi; \
      done; unset _seed_cfg \
  && cp -a /opt/harness/seed/skills/. /opt/harness/seed/opencode/skills/ \
+ && HOME=/opt/harness/install-home \
+    OPENCODE_CONFIG_DIR=/opt/harness/seed/opencode \
+    CHISLE_STATE_DIR=/opt/harness/install-home/.local/state/chisle \
+    chisle --only opencode \
  && rm -rf /opt/harness/install-home /opt/harness/seed/opencode/*.bak /opt/harness/seed/opencode/.*write-lock \
  && chown -R harness:harness /opt/harness
 
@@ -180,7 +190,8 @@ COPY --chown=harness:harness seed/pii-plugin /opt/harness/pii-plugin
 ENV OPENCHAMBER_DATA_DIR=/home/harness/.config/openchamber \
     OPENCHAMBER_HOST=0.0.0.0 \
     OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true \
-    OPENCODE_ENABLE_EXA=1
+    OPENCODE_ENABLE_EXA=1 \
+    CHISLE_STATE_DIR=/home/harness/.local/state/chisle
 
 WORKDIR /workspace
 EXPOSE 3000

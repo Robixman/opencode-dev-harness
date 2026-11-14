@@ -9,6 +9,7 @@ Two containers that together run a complete OpenCode coding harness:
 | [OpenCode](https://opencode.ai) | `2.3.0` (`@opencode/cli`) | the coding agent / TUI / server |
 | [OpenChamber](https://github.com/openchamber/openchamber) | `2.7.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.7` | multi-agent orchestration plugin (orchestrator + specialists) |
+| [Chisle](https://github.com/JayPokale/Chisle) | `3.12.1` | always-on terse/YAGNI ruleset + `/chisle` skill + OpenCode v2 tool-output compression plugin |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
 
 The stack is **two images** built locally by Compose and running as two
@@ -303,6 +304,17 @@ sessions.
   tier-scans the session provider for a flash/luna/haiku model, which is where
   `gpt-6-luna` came from. To manage the small model from the UI instead, leave
   `HARNESS_SMALL_MODEL` empty.
+- **Chisle (token efficiency)**: pinned `chisle` (`BUILD_CHISLE_VERSION` in
+  `.env`) ships the always-on terse/YAGNI ruleset (fenced block in
+  `~/.config/opencode/AGENTS.md`), the `/chisle` skill and an OpenCode v2
+  tool-output compression plugin (`~/.config/opencode/plugins/chisle/`). The
+  seed carries it and the entrypoint re-runs the pinned installer on every
+  start, so upgrades apply on container recreate. Compression is on by
+  default; set `CHISLE_DEFAULT_MODE=off` in `.env` to stay dormant until a
+  session runs `/chisle` (does not require a rebuild). Compressor state —
+  spill files can hold pre-redaction tool bytes — lives outside the config
+  root at `~/.local/state/chisle`; savings ledger: `chisle --stats` inside
+  the container.
 - **Extra environment variables** (API tokens, proxies): add them under
   `services.harness.environment` in `docker-compose.yml`, or use OpenChamber's
   **Settings → General → Environment variables** so they persist in
@@ -401,6 +413,7 @@ copy, set `HARNESS_PII_MODE=enforce` plus key material in `.env`, and
 | `oh-my-opencode-slim` agents have unavailable models | Edit `oh-my-opencode-slim.json` (or `/preset`) after authenticating the provider listed in the preset. |
 | TUI complains about no TTY | Use `docker compose exec --user harness harness opencode` from a real terminal, or use the terminal panel in OpenChamber. |
 | Git says "dubious ownership" in the workspace | The image sets `safe.directory = *` in `~/.gitconfig`; if you replaced it, add that entry. |
+| Chisle rule text or `/chisle` missing after an upgrade | The entrypoint re-runs the pinned installer on every start; check the boot log for `chisle ruleset/skills/plugin present`. If it says the refresh failed, run `docker compose exec --user harness harness chisle --only opencode` (resolves the config root like the plugin does). The ruleset block lives in `~/.config/opencode/AGENTS.md` between the `<!-- chisle-begin -->` / `<!-- chisle-end -->` fence. |
 | `git commit` fails: "Please tell me who you are" | Set `GIT_USER_NAME`/`GIT_USER_EMAIL` in `.env`, or run `git config --global user.name/user.email` in the container. |
 
 ## Production deployment

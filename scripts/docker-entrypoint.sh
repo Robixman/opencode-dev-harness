@@ -835,6 +835,33 @@ if [ -d /usr/local/lib/node_modules/oh-my-opencode-slim ] \
   unset _omo_cfg
 fi
 
+# --- 3e. chisle refresh -----------------------------------------------------
+# Chisle (pinned in the image via BUILD_CHISLE_VERSION) provides the always-on
+# terse/YAGNI ruleset (fenced block in AGENTS.md), the /chisle skill, and the
+# OpenCode v2 tool-output compression plugin (plugins/chisle/, native
+# `Plugin.define` entrypoint). The seed carries the current install, but
+# `cp -a -n` above never overwrites, so this re-runs the pinned installer on
+# every start: the skills and the compression plugin are refreshed
+# unconditionally, the ruleset fence is written only when missing, and a stale
+# v1 plugin left by an older image is removed. Fail-open: a missing binary or
+# a failed run leaves the config as is.
+# OPENCODE_CONFIG_DIR is scoped to this invocation only — exporting it would
+# make OpenCode load the same directory twice (see the note above). The
+# compressor's state dir is redirected off the config root: spill files can
+# hold pre-redaction tool bytes and must not sit in a config tree an operator
+# might export or inspect as "just config".
+if [ -d /usr/local/lib/node_modules/chisle ] \
+   && command -v chisle >/dev/null 2>&1; then
+  CHISLE_STATE_DIR="${CHISLE_STATE_DIR:-$XDG_STATE_HOME/chisle}"
+  export CHISLE_STATE_DIR
+  mkdir -p "$CHISLE_STATE_DIR" 2>/dev/null || true
+  if OPENCODE_CONFIG_DIR="$CONFIG_DIR" chisle --only opencode >/dev/null 2>&1; then
+    log "chisle ruleset/skills/plugin present in $CONFIG_DIR (pinned installer)"
+  else
+    log "warning: chisle refresh failed; leaving the config as is"
+  fi
+fi
+
 # --- 4. git identity + SSH key -------------------------------------------
 if [ ! -f "$APP_HOME/.gitconfig" ]; then
   cat >"$APP_HOME/.gitconfig" <<'GITCONFIG'
