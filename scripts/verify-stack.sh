@@ -1445,7 +1445,8 @@ HARDEN_SCOPE_TS
     echo "cannot install the cross-profile token probe in the container" >&2
     exit 1
   fi
-  if ! compose exec -T -e PROBE_EMAIL="$HARDEN_CANARY_EMAIL" --user harness "$SERVICE" \
+  if ! compose exec -T -e PROBE_EMAIL="$HARDEN_CANARY_EMAIL" \
+    -e BUN_INSTALL_CACHE_DIR=/tmp/harden-bun-cache --user harness "$SERVICE" \
     bun run /tmp/harden-scope-probe.ts; then
     echo "cross-profile token isolation probe failed: harden scope/key must mint distinct tokens and valueHmac from the everyday default (global) and from a different key" >&2
     exit 1
@@ -1628,7 +1629,8 @@ HARDEN_GATE_LIVE_TS
   fi
 
   harden_gate_run() {
-    compose exec -T -e GATE_MODE="$1" -e GATE_PATH="$2" --user harness "$SERVICE" \
+    compose exec -T -e GATE_MODE="$1" -e GATE_PATH="$2" \
+      -e BUN_INSTALL_CACHE_DIR=/tmp/harden-bun-cache --user harness "$SERVICE" \
       bun run /tmp/harden-gate-probe/live.ts 2>&1
   }
   harden_gate_ok=1
@@ -1981,6 +1983,7 @@ HARDEN_SHELL_TS
     shift
     compose exec -T -e SHELL_PROBE_MODE="$harden_shell_mode" -e SHELL_CANARY_EMAIL="$HARDEN_CANARY_EMAIL" \
       -e SHELL_CANARY_DIR=/sensitive -e SHELL_REPO_DIR=/workspace/verify-shell-repo \
+      -e BUN_INSTALL_CACHE_DIR=/tmp/harden-bun-cache \
       "$@" --user harness "$SERVICE" bun run /tmp/harden-gate-probe/probe.ts
   }
   harden_shell_rc=0
@@ -2488,15 +2491,28 @@ HARDEN_E2E_PROVIDER_BODY
         echo "e2e: provider body assertions failed (missing EMAIL_/PHONE_ token or a raw canary leaked)" >&2
       fi
 
-      # (b) the raw canary values are absent from the persisted session store.
+      # (b) the raw canary values are absent from the PERSISTENCE surfaces under
+      # $HOME: the opencode session storage, the OpenChamber data dir and the
+      # profile state dir. A whole-$HOME scan false-positives on bun's
+      # transpile cache of the verify's own probe scripts (observed live:
+      # ~/.bun/install/cache/@t@/*.pile holding the scope probe's canary
+      # fixture) — probe sources are verify-only artifacts, and the in-container
+      # bun runs now point BUN_INSTALL_CACHE_DIR at /tmp anyway, so $HOME never
+      # receives them. A transcript leak would land in these three trees.
+      # -a: the session DB is binary; grep must not skip it. Print every
+      # matching path and its first matching line: the canary values are
+      # synthetic, so the snippet is safe to show and names the surface.
       if ! compose exec -T -e CANARY="$HARDEN_CANARY_EMAIL" -e CANARY_PHONE="$HARDEN_CANARY_PHONE" \
         --user harness "$SERVICE" sh -s <<'HARDEN_E2E_TRANSCRIPT'
 set -eu
-# -a: the session DB is binary; grep must not skip it. Print every matching
-# path and its first matching line: the canary values are synthetic, so the
-# snippet is safe to show and names the leaking surface directly.
-email_hits="$(grep -ral -- "$CANARY" "$HOME" 2>/dev/null || true)"
-phone_hits="$(grep -ral -- "$CANARY_PHONE" "$HOME" 2>/dev/null || true)"
+email_hits="$(grep -ral -- "$CANARY" \
+  "$HOME/.local/share/opencode" "$HOME/.config/openchamber" \
+  "$HOME/.local/share/pii-plugin-harden" "$HOME/.local/state" \
+  2>/dev/null || true)"
+phone_hits="$(grep -ral -- "$CANARY_PHONE" \
+  "$HOME/.local/share/opencode" "$HOME/.config/openchamber" \
+  "$HOME/.local/share/pii-plugin-harden" "$HOME/.local/state" \
+  2>/dev/null || true)"
 if [ -n "$email_hits" ] || [ -n "$phone_hits" ]; then
   echo "raw canary values found in the persisted session store under \$HOME:" >&2
   printf '%s\n%s\n' "$email_hits" "$phone_hits" | sed '/^$/d' | sort -u | while IFS= read -r leak_file; do
