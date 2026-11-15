@@ -1094,33 +1094,34 @@ if [ "$PROFILE" = "harden" ]; then
   fi
   if ! compose exec -T -e HARDEN_EVERYDAY_TOKEN_KEY="$harden_everyday_key" --user harness "$SERVICE" sh -s <<'HARDEN_ENV_CHECK'
 set -eu
-test "${HARNESS_PROFILE:-}" = harden
-test "${HARNESS_PII_SCOPE:-}" = harden
-test "${HARNESS_PII_STATE_DIR:-}" = /home/harness/.local/share/pii-plugin-harden
-test "${OMO_SLIM_PRESET:-}" = harden
-test -n "${HARNESS_PII_TOKEN_KEY:-}"
+fail() { echo "harden env check failed: $1" >&2; exit 1; }
+[ "${HARNESS_PROFILE:-}" = harden ] || fail "HARNESS_PROFILE='${HARNESS_PROFILE:-<unset>}' (expected harden)"
+[ "${HARNESS_PII_SCOPE:-}" = harden ] || fail "HARNESS_PII_SCOPE='${HARNESS_PII_SCOPE:-<unset>}' (expected harden)"
+[ "${HARNESS_PII_STATE_DIR:-}" = /home/harness/.local/share/pii-plugin-harden ] || fail "HARNESS_PII_STATE_DIR='${HARNESS_PII_STATE_DIR:-<unset>}' (expected the relocated dir)"
+[ "${OMO_SLIM_PRESET:-}" = harden ] || fail "OMO_SLIM_PRESET='${OMO_SLIM_PRESET:-<unset>}' (expected harden)"
+[ -n "${HARNESS_PII_TOKEN_KEY:-}" ] || fail "HARNESS_PII_TOKEN_KEY is empty in the container"
 if [ -n "${HARDEN_EVERYDAY_TOKEN_KEY:-}" ]; then
-  test "$HARNESS_PII_TOKEN_KEY" != "$HARDEN_EVERYDAY_TOKEN_KEY"
+  [ "$HARNESS_PII_TOKEN_KEY" != "$HARDEN_EVERYDAY_TOKEN_KEY" ] || fail "HARNESS_PII_TOKEN_KEY equals the everyday .env key — tokens would restore across profiles; set a distinct key in .env.harden (openssl rand -hex 32)"
 fi
 # sql-gate wiring: the harness holds the URL and the alias allowlist only.
-test -n "${SQLGATE_URL:-}"
+[ -n "${SQLGATE_URL:-}" ] || fail "SQLGATE_URL is empty in the container"
 case "$SQLGATE_URL" in
   http://*|https://*) ;;
-  *) exit 1 ;;
+  *) fail "SQLGATE_URL='$SQLGATE_URL' is not an http(s) URL" ;;
 esac
 # The key must reach the harness even when the allowlist is empty (isolated run).
-test "${SQLGATE_ALIASES+set}" = set
+[ "${SQLGATE_ALIASES+set}" = set ] || fail "SQLGATE_ALIASES is unset in the container"
 # No database credential of any kind may reach the harness process.
-test -z "${SQLGATE_DSNS:-}"
+[ -z "${SQLGATE_DSNS:-}" ] || fail "SQLGATE_DSNS is set in the harness container — database credentials leaked into the harness env"
 if env | grep -q '^SQLGATE_DSNS='; then
-  exit 1
+  fail "SQLGATE_DSNS appears in the harness env"
 fi
 if env | grep -qE 'postgres(ql)?://'; then
-  exit 1
+  fail "a postgres(ql):// DSN value is visible in the harness env"
 fi
 HARDEN_ENV_CHECK
   then
-    echo "hardened profile: in-container env is not harden (HARNESS_PROFILE/HARNESS_PII_SCOPE/HARNESS_PII_STATE_DIR/OMO_SLIM_PRESET), the token key matches the everyday .env, or sql-gate wiring is wrong (SQLGATE_URL/SQLGATE_ALIASES missing, a DSN present)" >&2
+    echo "hardened in-container env check failed (the specific assertion is printed above)" >&2
     echo "hint: compose reads ./.env unless --env-file is given; deploy with --env-file .env.harden (the gate does when that file exists)" >&2
     exit 1
   fi
