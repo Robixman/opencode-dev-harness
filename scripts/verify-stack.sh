@@ -1254,7 +1254,8 @@ HARDEN_IMMUTABLE_CHECK
   # process, read its port and password from /proc, then talk to 127.0.0.1 with
   # basic auth (username "opencode").
   opencode_api() {
-    compose exec -T -e OAG_METHOD="$1" -e OAG_PATH="$2" -e OAG_BODY="${3:-}" --user harness "$SERVICE" sh -s <<'OPENCODE_API'
+    compose exec -T -e OAG_METHOD="$1" -e OAG_PATH="$2" -e OAG_BODY="${3:-}" \
+      -e OAG_DIR="${OPENCODE_API_DIR:-}" --user harness "$SERVICE" sh -s <<'OPENCODE_API'
 set -eu
 pid=""
 for d in /proc/[0-9]*; do
@@ -1277,11 +1278,14 @@ OAG_PORT="$port" OAG_PASSWORD="$password" node -e '
 const port = process.env.OAG_PORT
 const password = process.env.OAG_PASSWORD
 const body = process.env.OAG_BODY || ""
+// The API is location-scoped: without a pin the requestRef falls back to the
+// serve process cwd, which need not be the location whose plugins we assert.
 fetch("http://127.0.0.1:" + port + process.env.OAG_PATH, {
   method: process.env.OAG_METHOD,
   headers: {
     authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64"),
     accept: "application/json",
+    ...(process.env.OAG_DIR ? { "x-opencode-directory": process.env.OAG_DIR } : {}),
     ...(body ? { "content-type": "application/json" } : {}),
   },
   ...(body ? { body } : {}),
@@ -2003,25 +2007,100 @@ HARDEN_SHELL_TS
   fi
 
 
-  # 9. Managed-plugin probe. The entrypoint re-registers the PII plugin in the
-  # USER config on every start, which would make "the plugin survives" trivial.
-  # So: remove the user-layer entry, reload the RUNNING server (POST
-  # /api/location/reload, the pinned build's config-reload route), then prove
-  # the plugin is still registered in the effective plugin list — i.e. the
-  # managed layer in /etc/opencode supplied it. The same GET /api/plugin must
-  # also show the sensitive-gate plugin ACTIVE: it has no user-layer entry and
-  # no heartbeat, so this response is the only non-e2e proof it loaded. The user
-  # file is restored afterwards, because later sections assert the entrypoint's
-  # registration.
+  # 9. Managed-plugin proofs. Two different shapes, because the two plugins
+  # have different registration sources:
+  #   Gate: the ONLY registration source is the managed layer in /etc/opencode
+  #   (the entrypoint never writes it to the user config), so "active at boot"
+  #   is already the managed-layer proof — asserted BEFORE any strip.
+  #   PII: the entrypoint re-registers it in the USER config on every start,
+  #   which would make "the plugin survives" trivial — so strip the user-layer
+  #   entry, reload the RUNNING server (POST /api/location/reload), and require
+  #   the API branch (registry populated AND the entry active); the heartbeat
+  #   is only a degraded fallback signal (a transient activation or the still-
+  #   beating boot instance can write one, so it must never end the poll).
+  # /api/plugin is location-scoped and never waits for activation, so every
+  # poll requires a non-empty registry (readiness) before any membership jq;
+  # the location is pinned to the workspace via x-opencode-directory.
   harden_user_cfg="$HARDEN_SCRATCH/opencode-user.json"
   compose exec -T --user harness "$SERVICE" cat /home/harness/.config/opencode/opencode.json \
     >"$harden_user_cfg" || {
     echo "cannot back up the user-layer opencode.json" >&2
     exit 1
   }
-  # Baseline registry with the user layer intact: proves the endpoint's shape
-  # and whether the gate loads at boot at all (independent of the strip).
-  harden_plugins_boot="$(opencode_api GET /api/plugin 2>/dev/null || true)"
+  # 9b. Managed-layer plugin proofs. /api/plugin is LOCATION-scoped and never
+  # waits for activation (v2.3.0: requestRef falls back to the serve process
+  # cwd; a cold location answers {"data":[]} — an empty list is "not activated
+  # YET", never a membership verdict). So: pin the location to the workspace,
+  # and treat readiness (non-empty data) as a precondition before any
+  # membership assertion.
+  harden_probe_dir="$(compose exec -T --user harness "$SERVICE" \
+    sh -c 'printf %s "${HARNESS_WORKSPACE_DIR:-/workspace}"' 2>/dev/null || true)"
+  [ -n "$harden_probe_dir" ] || harden_probe_dir="/workspace"
+  OPENCODE_API_DIR="$harden_probe_dir"
+  export OPENCODE_API_DIR
+
+  # Gate proof, at boot: the gate has NO user-layer registration source (the
+  # entrypoint registers only the PII plugin there), so the gate being active
+  # in the registry IS the managed-layer proof — no strip needed. Poll until
+  # the registry is populated AND the gate is active; an empty registry only
+  # means the location has not finished activating yet.
+  harden_gate_ok=0
+  harden_gate_last=""
+  harden_gate_cold=1
+  harden_gate_try=0
+  while [ "$harden_gate_try" -lt 24 ]; do
+    if harden_gate_payload="$(opencode_api GET /api/plugin 2>/dev/null)" && [ -n "$harden_gate_payload" ]; then
+      harden_gate_last="$harden_gate_payload"
+      if printf '%s' "$harden_gate_payload" | compose exec -T --user harness "$SERVICE" \
+        jq -e '(.data | length) > 0' >/dev/null 2>&1; then
+        harden_gate_cold=0
+        if printf '%s' "$harden_gate_payload" | compose exec -T --user harness "$SERVICE" jq -e '
+          [ .data[]
+            | select(((.source.target // .source.path // "") | (. == "/opt/harness/sensitive-gate" or startswith("/opt/harness/sensitive-gate/"))))
+          ] as $g
+          | (($g | length) > 0) and ($g | all(.state.status == "active"))
+        ' >/dev/null 2>&1; then
+          harden_gate_ok=1
+          break
+        fi
+      fi
+    fi
+    harden_gate_try=$((harden_gate_try + 1))
+    sleep 5
+  done
+  if [ "$harden_gate_ok" != "1" ]; then
+    echo "the sensitive gate plugin is not active in the registry (GET /api/plugin, pinned location $harden_probe_dir); containment is unaffected (builtin read/grep/glob stay denied, fail-closed) but the only sanctioned /sensitive channel is absent and sessions cannot read sensitive data" >&2
+    echo "--- registry state after $((harden_gate_try)) polls:" >&2
+    if [ "$harden_gate_cold" = "1" ]; then
+      echo "  the registry NEVER populated (data empty on every poll): the location's plugin activation pipeline is not running — check the server log below for 'failed to reload plugins'" >&2
+    else
+      echo "  the registry populated but never listed an active /opt/harness/sensitive-gate entry" >&2
+    fi
+    echo "--- /api/plugin (pinned location), last raw payload:" >&2
+    if [ -n "$harden_gate_last" ]; then
+      printf '%s' "$harden_gate_last" | head -c 3000 >&2; echo >&2
+    else
+      echo "  (no payload)" >&2
+    fi
+    echo "--- /api/plugin (DEFAULT location, no header):" >&2
+    OPENCODE_API_DIR="" opencode_api GET /api/plugin 2>/dev/null | head -c 1500 >&2 || true
+    echo >&2
+    echo "--- effective config plugins (GET /api/config):" >&2
+    opencode_api GET /api/config 2>/dev/null | jq -r '.data.plugins // .plugins // empty' 2>&1 | head -c 2000 >&2 || true
+    echo >&2
+    echo "--- opencode processes in the container:" >&2
+    compose exec -T --user harness "$SERVICE" sh -c 'ps -eo pid,args 2>/dev/null | grep -i "[o]pencode" || true' 2>&1 | sed 's/^/    /' >&2
+    echo "--- server log, recent plugin-activation failures:" >&2
+    compose logs "$SERVICE" 2>&1 | grep -iE "failed to (reload|load) plugin|failed to reload plugins" | tail -5 | sed 's/^/    /' >&2 || true
+    unset OPENCODE_API_DIR
+    exit 1
+  fi
+  echo "sensitive-gate active at boot (GET /api/plugin, pinned location, state active; the gate has no user-layer entry, so the managed layer supplied it)"
+
+  # PII proof: strip the user-layer entry, reload, and require the API branch.
+  # The heartbeat is only a degraded fallback signal afterwards: it cannot
+  # distinguish a reloaded instance from the boot instance still beating, so it
+  # must never end this poll.
   if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_PLUGIN_STRIP'
 set -eu
 cfg="$HOME/.config/opencode/opencode.json"
@@ -2033,6 +2112,7 @@ jq -e '[.plugins[]? | if type == "string" then . else (.package // "") end]
 HARDEN_PLUGIN_STRIP
   then
     echo "cannot remove the user-layer PII plugin entry (probe setup failed)" >&2
+    unset OPENCODE_API_DIR
     exit 1
   fi
   harden_reload_epoch="$(date +%s)"
@@ -2052,44 +2132,37 @@ HARDEN_PLUGIN_STRIP
     compose restart "$SERVICE" >/dev/null
     wait_healthy || {
       echo "hardened plugin probe: the restarted harness did not become healthy" >&2
+      unset OPENCODE_API_DIR
       exit 1
     }
   fi
   harden_plugin_ok=0
-  harden_beat_ok=0
-  harden_beat_probed=0
-  harden_plug_gate_probed=0
-  harden_plug_gate_ok=0
+  harden_plugins_last=""
+  harden_pii_cold=1
   harden_try=0
   while [ "$harden_try" -lt 30 ]; do
     if harden_plugins="$(opencode_api GET /api/plugin 2>/dev/null)" && [ -n "$harden_plugins" ]; then
-      harden_plug_gate_probed=1
-      if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
-        [ .data[]
-          | select(((.source.target // .source.path // "") | (. == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/"))))
-        ] as $p
-        | (($p | length) > 0) and ($p | all(.state.status == "active"))
-      ' >/dev/null 2>&1; then
-        harden_plugin_ok=1
-      fi
-      if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
-        [ .data[]
-          | select(((.source.target // .source.path // "") | (. == "/opt/harness/sensitive-gate" or startswith("/opt/harness/sensitive-gate/"))))
-        ] as $g
-        | (($g | length) > 0) and ($g | all(.state.status == "active"))
-      ' >/dev/null 2>&1; then
-        harden_plug_gate_ok=1
-      fi
-      # Keep polling until BOTH managed-layer plugins are active: a snapshot
-      # where the PII plugin is already active but the gate has not finished
-      # loading yet is not evidence either way.
       harden_plugins_last="$harden_plugins"
-      if [ "$harden_plugin_ok" = "1" ] && [ "$harden_plug_gate_ok" = "1" ]; then
-        break
+      if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" \
+        jq -e '(.data | length) > 0' >/dev/null 2>&1; then
+        harden_pii_cold=0
+        if printf '%s' "$harden_plugins" | compose exec -T --user harness "$SERVICE" jq -e '
+          [ .data[]
+            | select(((.source.target // .source.path // "") | (. == "/opt/harness/pii-plugin" or startswith("/opt/harness/pii-plugin/"))))
+          ] as $p
+          | (($p | length) > 0) and ($p | all(.state.status == "active"))
+        ' >/dev/null 2>&1; then
+          harden_plugin_ok=1
+          break
+        fi
       fi
     fi
-    harden_beat_probed=1
-    if compose exec -T -e HARDEN_RELOAD_EPOCH="$harden_reload_epoch" --user harness "$SERVICE" sh -s <<'HARDEN_BEAT_PROBE' 2>/dev/null; then
+    harden_try=$((harden_try + 1))
+    sleep 5
+  done
+  # Heartbeat signal for the fallback wording only — checked AFTER the poll.
+  harden_beat_ok=0
+  if compose exec -T -e HARDEN_RELOAD_EPOCH="$harden_reload_epoch" --user harness "$SERVICE" sh -s <<'HARDEN_BEAT_PROBE' 2>/dev/null; then
 set -eu
 beat="${HARNESS_PII_HEARTBEAT:-${XDG_STATE_HOME:-$HOME/.local/state}/harness/pii-plugin.heartbeat}"
 test -f "$beat"
@@ -2098,16 +2171,13 @@ test "$mtime" -ge "$HARDEN_RELOAD_EPOCH"
 age=$(($(date +%s) - mtime))
 test "$age" -le 300
 HARDEN_BEAT_PROBE
-      harden_beat_ok=1
-      break
-    fi
-    harden_try=$((harden_try + 1))
-    sleep 5
-  done
+    harden_beat_ok=1
+  fi
   # Restore the user layer first: the remaining sections assert it.
   compose exec -T --user harness "$SERVICE" sh -c 'cat > "$HOME/.config/opencode/opencode.json"' \
     <"$harden_user_cfg" || {
     echo "cannot restore the user-layer opencode.json after the plugin probe" >&2
+    unset OPENCODE_API_DIR
     exit 1
   }
   compose exec -T --user harness "$SERVICE" sh -c '
@@ -2115,9 +2185,11 @@ HARDEN_BEAT_PROBE
       | any(startswith(\"/opt/harness/pii-plugin\"))" "$HOME/.config/opencode/opencode.json" >/dev/null
   ' || {
     echo "user-layer opencode.json was not restored with the PII plugin entry" >&2
+    unset OPENCODE_API_DIR
     exit 1
   }
   opencode_api POST /api/location/reload >/dev/null 2>&1 || true
+  unset OPENCODE_API_DIR
   if [ "$harden_plugin_ok" = "1" ]; then
     if [ "$harden_proof" = "managed" ]; then
       echo "managed layer re-supplied the PII plugin after its user-layer entry was removed (GET /api/plugin, state active)"
@@ -2126,43 +2198,13 @@ HARDEN_BEAT_PROBE
     fi
   elif [ "$harden_beat_ok" = "1" ]; then
     if [ "$harden_proof" = "managed" ]; then
-      echo "PII plugin heartbeat refreshed after the user-layer entry was removed (managed layer supplied the plugin)"
+      echo "PII plugin heartbeat refreshed after the user-layer entry was removed (weaker proof: the beat cannot distinguish a reloaded instance from the boot instance still beating)" >&2
     else
-      echo "PII plugin heartbeat fresh after user-layer removal (proof: service restart — entrypoint re-registration cannot be ruled out; managed-file shape assertion is the primary evidence)"
+      echo "PII plugin heartbeat fresh after user-layer removal (proof: service restart — entrypoint re-registration cannot be ruled out; managed-file shape assertion is the primary evidence)" >&2
     fi
   else
-    echo "the PII plugin was not reloaded after removing the user-layer entry (proof: $harden_proof)" >&2
+    echo "the PII plugin was not reloaded after removing the user-layer entry (proof: $harden_proof; registry state: $([ "$harden_pii_cold" = 1 ] && echo 'never populated' || echo 'populated, pii entry absent/inactive'))" >&2
     exit 1
-  fi
-  if [ "$harden_beat_probed" = "1" ] && [ "$harden_beat_ok" != "1" ]; then
-    echo "warning: PII heartbeat did not refresh after the config reload; residual: a fresh heartbeat needs a plugin hook init, which a reload may not perform for an unconfigured plugin instance" >&2
-  fi
-  # The gate plugin is the ONLY sanctioned /sensitive channel (builtin
-  # read/grep/glob are denied). A missing gate is fail-closed and does not weaken
-  # containment, but sessions cannot read sensitive data at all, so it is a
-  # failed deployment rather than a silent degradation.
-  if [ "$harden_plug_gate_probed" = "1" ] && [ "$harden_plug_gate_ok" != "1" ]; then
-    echo "the sensitive gate plugin failed to load (GET /api/plugin: no active /opt/harness/sensitive-gate entry); containment is unaffected (builtin read/grep/glob stay denied, fail-closed) but the only sanctioned /sensitive channel is absent and sessions cannot read sensitive data" >&2
-    echo "--- /api/plugin AT BOOT (user layer intact):" >&2
-    if [ -n "${harden_plugins_boot:-}" ]; then
-      printf '%s' "$harden_plugins_boot" | head -c 3000 >&2; echo >&2
-    else
-      echo "  (no payload)" >&2
-    fi
-    echo "--- /api/plugin AFTER strip+reload (last observed):" >&2
-    if [ -n "${harden_plugins_last:-}" ]; then
-      printf '%s' "$harden_plugins_last" | head -c 3000 >&2; echo >&2
-    else
-      echo "  (no payload)" >&2
-    fi
-    echo "--- effective config plugins (GET /api/config .plugins):" >&2
-    opencode_api GET /api/config 2>/dev/null | jq -r '.data.plugins // .plugins // empty' 2>&1 | head -c 2000 >&2 || true
-    echo >&2
-    exit 1
-  fi
-  if [ "$harden_plug_gate_probed" != "1" ]; then
-    HARDEN_CONDITIONAL=1
-    echo "warning: sensitive-gate load unverified (GET /api/plugin did not answer); the gate self-test and canary probes still cover its pipeline" >&2
   fi
   echo "user-layer opencode.json restored after the managed-plugin probe"
 
