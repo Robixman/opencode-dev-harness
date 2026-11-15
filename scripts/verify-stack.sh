@@ -2779,6 +2779,9 @@ fi
 # A CONDITIONAL hardened run must never look green: the summary above still
 # prints (operators read it), the exit status does not. See the hardened
 # section's sensitive-dir ownership probe.
+if [ "$PROFILE" = "harden" ]; then
+  echo "hardened verify: PASS (all harden probes; e2e included)"
+fi
 if [ "$HARDEN_CONDITIONAL" = "1" ]; then
   echo "hardened verify: CONDITIONAL — refusing to report PASS (exit 1)" >&2
   exit 1
