@@ -2492,13 +2492,18 @@ HARDEN_E2E_PROVIDER_BODY
       if ! compose exec -T -e CANARY="$HARDEN_CANARY_EMAIL" -e CANARY_PHONE="$HARDEN_CANARY_PHONE" \
         --user harness "$SERVICE" sh -s <<'HARDEN_E2E_TRANSCRIPT'
 set -eu
-# -a: the session DB is binary; grep must not skip it.
-if grep -ral -- "$CANARY" "$HOME" 2>/dev/null | grep -q .; then
-  echo "raw canary email found in the persisted session store" >&2
-  exit 1
-fi
-if grep -ral -- "$CANARY_PHONE" "$HOME" 2>/dev/null | grep -q .; then
-  echo "raw canary phone found in the persisted session store" >&2
+# -a: the session DB is binary; grep must not skip it. Print every matching
+# path and its first matching line: the canary values are synthetic, so the
+# snippet is safe to show and names the leaking surface directly.
+email_hits="$(grep -ral -- "$CANARY" "$HOME" 2>/dev/null || true)"
+phone_hits="$(grep -ral -- "$CANARY_PHONE" "$HOME" 2>/dev/null || true)"
+if [ -n "$email_hits" ] || [ -n "$phone_hits" ]; then
+  echo "raw canary values found in the persisted session store under \$HOME:" >&2
+  printf '%s\n%s\n' "$email_hits" "$phone_hits" | sed '/^$/d' | sort -u | while IFS= read -r leak_file; do
+    echo "  FILE: $leak_file" >&2
+    grep -an -m1 -e "$CANARY" -e "$CANARY_PHONE" "$leak_file" 2>/dev/null \
+      | cut -c1-400 | sed 's/^/    /' >&2 || true
+  done
   exit 1
 fi
 HARDEN_E2E_TRANSCRIPT
