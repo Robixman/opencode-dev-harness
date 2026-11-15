@@ -827,17 +827,35 @@ PII_BEAT_DIAGNOSE
       compose exec -T --user harness "$SERVICE" sh -s <<'PII_RESTORE_SECRET_CHECK'
 set -eu
 secret_file="$HOME/.local/share/pii-plugin/restore.secret"
+state_dir="${HARNESS_PII_STATE_DIR:-$HOME/.local/share/pii-plugin}"
+diag() {
+  echo "--- restore-secret diagnostics (state dir: $state_dir)" >&2
+  echo "--- exec env: HARNESS_PII_STATE_DIR=${HARNESS_PII_STATE_DIR:-<unset>}" >&2
+  for d in "$HOME/.local/share/pii-plugin" "$state_dir"; do
+    echo "--- ls -la $d" >&2
+    ls -la "$d" 2>&1 | sed 's/^/    /' >&2
+  done
+  if [ -f "$state_dir/pii.log" ]; then
+    echo "--- tail -n 15 $state_dir/pii.log" >&2
+    tail -n 15 "$state_dir/pii.log" 2>&1 | sed 's/^/    /' >&2
+  else
+    echo "--- no pii.log under $state_dir" >&2
+  fi
+}
 test -f "$secret_file" || {
-  echo "PII restore secret file missing: $secret_file (the plugin never materialised it for the guest service)" >&2
+  echo "PII restore secret file missing: $secret_file (neither the plugin nor the hardened compat copy wrote it)" >&2
+  diag
   exit 1
 }
 mode="$(stat -c %a "$secret_file" 2>/dev/null || echo unknown)"
 test "$mode" = "600" || {
   echo "PII restore secret file mode is $mode, expected 600: $secret_file" >&2
+  diag
   exit 1
 }
 test -s "$secret_file" || {
   echo "PII restore secret file is empty: $secret_file" >&2
+  diag
   exit 1
 }
 PII_RESTORE_SECRET_CHECK
