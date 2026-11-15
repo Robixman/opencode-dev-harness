@@ -2019,6 +2019,9 @@ HARDEN_SHELL_TS
     echo "cannot back up the user-layer opencode.json" >&2
     exit 1
   }
+  # Baseline registry with the user layer intact: proves the endpoint's shape
+  # and whether the gate loads at boot at all (independent of the strip).
+  harden_plugins_boot="$(opencode_api GET /api/plugin 2>/dev/null || true)"
   if ! compose exec -T --user harness "$SERVICE" sh -s <<'HARDEN_PLUGIN_STRIP'
 set -eu
 cfg="$HOME/.config/opencode/opencode.json"
@@ -2140,14 +2143,21 @@ HARDEN_BEAT_PROBE
   # failed deployment rather than a silent degradation.
   if [ "$harden_plug_gate_probed" = "1" ] && [ "$harden_plug_gate_ok" != "1" ]; then
     echo "the sensitive gate plugin failed to load (GET /api/plugin: no active /opt/harness/sensitive-gate entry); containment is unaffected (builtin read/grep/glob stay denied, fail-closed) but the only sanctioned /sensitive channel is absent and sessions cannot read sensitive data" >&2
-    echo "--- /api/plugin entries as last observed:" >&2
-    if [ -n "${harden_plugins_last:-}" ]; then
-      printf '%s' "$harden_plugins_last" | compose exec -T --user harness "$SERVICE" \
-        jq -r '.data[] | "  \(.source.target // .source.path // "?")  status=\(.state.status // "?")  error=\(.state.error // "-")"' 2>&1 \
-        | sed 's/^/    /' >&2 || true
+    echo "--- /api/plugin AT BOOT (user layer intact):" >&2
+    if [ -n "${harden_plugins_boot:-}" ]; then
+      printf '%s' "$harden_plugins_boot" | head -c 3000 >&2; echo >&2
     else
-      echo "  (no /api/plugin payload was captured)" >&2
+      echo "  (no payload)" >&2
     fi
+    echo "--- /api/plugin AFTER strip+reload (last observed):" >&2
+    if [ -n "${harden_plugins_last:-}" ]; then
+      printf '%s' "$harden_plugins_last" | head -c 3000 >&2; echo >&2
+    else
+      echo "  (no payload)" >&2
+    fi
+    echo "--- effective config plugins (GET /api/config .plugins):" >&2
+    opencode_api GET /api/config 2>/dev/null | jq -r '.data.plugins // .plugins // empty' 2>&1 | head -c 2000 >&2 || true
+    echo >&2
     exit 1
   fi
   if [ "$harden_plug_gate_probed" != "1" ]; then
