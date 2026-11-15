@@ -981,7 +981,18 @@ if [ "$PROFILE" = "harden" ]; then
     echo "hardened harness service does not set HARNESS_PII_STATE_DIR" >&2
     exit 1
   }
-  echo "hardened compose contract present (/sensitive:ro, HARNESS_PROFILE, PII scope + state dir)"
+  # The preset is part of the profile contract, so it must be a LITERAL pin:
+  # ${OMO_SLIM_PRESET:-harden} would let an everyday-flavoured value in
+  # .env.harden (or the operator's shell) silently select a permissive preset.
+  printf '%s\n' "$harden_harness" | grep -qE '^ +OMO_SLIM_PRESET: harden$' || {
+    echo "hardened harness service does not pin OMO_SLIM_PRESET: harden literally (interpolation lets an everyday preset select itself)" >&2
+    exit 1
+  }
+  printf '%s\n' "$harden_harness" | grep -qE '^ +HARNESS_PII_MODE: enforce$' || {
+    echo "hardened harness service does not pin HARNESS_PII_MODE: enforce" >&2
+    exit 1
+  }
+  echo "hardened compose contract present (/sensitive:ro, HARNESS_PROFILE, PII scope + state dir, literal preset + mode pins)"
 
   # 1b. sql-gate service, statically. The gate exists so the model never holds a
   # database credential and never sees unredacted rows: it is internal-only (no

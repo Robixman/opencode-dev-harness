@@ -50,7 +50,8 @@ services:
         # BUILD_* = build-time only: changing one requires a rebuild. The
         # inner ${OLD_NAME:-...} fallback keeps pre-rename .env files working
         # for one release. OMO_SLIM_PRESET and HARNESS_SMALL_MODEL* stay
-        # unprefixed because the entrypoint reads them again at runtime.
+        # unprefixed because the image is shared with the everyday profile;
+        # the hardened runtime env below pins the preset literally.
         BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.0}}
         BUILD_OPENCHAMBER_VERSION: ${BUILD_OPENCHAMBER_VERSION:-${OPENCHAMBER_VERSION:-2.7.1}}
         BUILD_OMO_SLIM_VERSION: ${BUILD_OMO_SLIM_VERSION:-${OMO_SLIM_VERSION:-3.0.7}}
@@ -93,10 +94,12 @@ services:
       # Optional commit identity for git inside the workspace (set in .env.harden).
       GIT_USER_NAME: ${GIT_USER_NAME:-}
       GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
-      # Preset pin (runtime + build arg): the hardened preset replaces the
-      # everyday seed selection, so a home shared by accident cannot fall back
-      # to a permissive preset.
-      OMO_SLIM_PRESET: ${OMO_SLIM_PRESET:-harden}
+      # Preset pin (runtime): LITERAL, not interpolated — the hardened preset
+      # replaces the everyday seed selection, and an everyday-flavoured
+      # OMO_SLIM_PRESET in .env.harden must not select a permissive preset here.
+      # The build arg above stays interpolatable: the image is shared with the
+      # everyday profile, and this runtime pin always wins at boot.
+      OMO_SLIM_PRESET: harden
       # Chisle session-start mode (on|off). Empty/unset = upstream default (on).
       CHISLE_DEFAULT_MODE: ${CHISLE_DEFAULT_MODE:-}
       # Small model for session titles + background tasks (set in .env.harden).
