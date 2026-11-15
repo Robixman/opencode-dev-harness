@@ -294,6 +294,10 @@ services:
     image: ai-harness-sql-gate:${HARNESS_IMAGE_TAG:-0.1.0}
     container_name: ${HARNESS_SQLGATE_CONTAINER_NAME:-ai-harness-harden-sql-gate}
     init: true
+    extra_hosts:
+      # A database may run on the host (the DSN decides); the harness service
+      # has the same alias above.
+      - "host.docker.internal:host-gateway"
     # Internal only, exactly like pii-analyzer: no published port, so neither
     # the host nor an everyday Compose project can reach it.
     expose:
