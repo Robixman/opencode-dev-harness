@@ -2077,7 +2077,11 @@ HARDEN_PLUGIN_STRIP
       ' >/dev/null 2>&1; then
         harden_plug_gate_ok=1
       fi
-      if [ "$harden_plugin_ok" = "1" ]; then
+      # Keep polling until BOTH managed-layer plugins are active: a snapshot
+      # where the PII plugin is already active but the gate has not finished
+      # loading yet is not evidence either way.
+      harden_plugins_last="$harden_plugins"
+      if [ "$harden_plugin_ok" = "1" ] && [ "$harden_plug_gate_ok" = "1" ]; then
         break
       fi
     fi
@@ -2136,6 +2140,14 @@ HARDEN_BEAT_PROBE
   # failed deployment rather than a silent degradation.
   if [ "$harden_plug_gate_probed" = "1" ] && [ "$harden_plug_gate_ok" != "1" ]; then
     echo "the sensitive gate plugin failed to load (GET /api/plugin: no active /opt/harness/sensitive-gate entry); containment is unaffected (builtin read/grep/glob stay denied, fail-closed) but the only sanctioned /sensitive channel is absent and sessions cannot read sensitive data" >&2
+    echo "--- /api/plugin entries as last observed:" >&2
+    if [ -n "${harden_plugins_last:-}" ]; then
+      printf '%s' "$harden_plugins_last" | compose exec -T --user harness "$SERVICE" \
+        jq -r '.data[] | "  \(.source.target // .source.path // "?")  status=\(.state.status // "?")  error=\(.state.error // "-")"' 2>&1 \
+        | sed 's/^/    /' >&2 || true
+    else
+      echo "  (no /api/plugin payload was captured)" >&2
+    fi
     exit 1
   fi
   if [ "$harden_plug_gate_probed" != "1" ]; then
