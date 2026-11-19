@@ -6,7 +6,7 @@ Two containers that together run a complete OpenCode coding harness:
 
 | Component | Version | Role |
 |---|---|---|
-| [OpenCode](https://opencode.ai) | `2.3.0` (`@opencode/cli`) | the coding agent / TUI / server |
+| [OpenCode](https://opencode.ai) | `2.3.2` (`@opencode/cli`) | the coding agent / TUI / server |
 | [OpenChamber](https://github.com/openchamber/openchamber) | `2.7.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.7` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Chisle](https://github.com/JayPokale/Chisle) | `3.12.1` | always-on terse/YAGNI ruleset + `/chisle` skill + OpenCode v2 tool-output compression plugin |
@@ -249,6 +249,12 @@ sessions.
   catalog instead; on networks that silently drop outbound traffic the fetch
   stalls boot for minutes). Project-level config in `/workspace/.opencode/`
   is also picked up.
+- **Instruction files**: since OpenCode 2.3.1 a `CLAUDE.md` is loaded again
+  wherever a directory has no `AGENTS.md` (and `~/.claude/CLAUDE.md` acts as a
+  global fallback), so workspace projects can carry agent instructions in
+  either filename. Seeded `AGENTS.md` files keep precedence in their own
+  directories. Set `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1` in the container
+  environment to keep the pre-2.3.1, `AGENTS.md`-only behavior.
 - **oh-my-opencode-slim config**:
   `./data/home/.config/opencode/oh-my-opencode-slim.json`. Background subagents
   and keyless websearch are enabled through container environment variables, so

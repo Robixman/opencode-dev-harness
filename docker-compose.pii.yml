@@ -18,7 +18,7 @@ services:
         # inner ${OLD_NAME:-...} fallback keeps pre-rename .env files working
         # for one release. OMO_SLIM_PRESET and HARNESS_SMALL_MODEL* stay
         # unprefixed because the entrypoint reads them again at runtime.
-        BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.0}}
+        BUILD_OPENCODE_VERSION: ${BUILD_OPENCODE_VERSION:-${OPENCODE_VERSION:-2.3.2}}
         BUILD_OPENCHAMBER_VERSION: ${BUILD_OPENCHAMBER_VERSION:-${OPENCHAMBER_VERSION:-2.7.1}}
         BUILD_OMO_SLIM_VERSION: ${BUILD_OMO_SLIM_VERSION:-${OMO_SLIM_VERSION:-3.0.7}}
         BUILD_CHISLE_VERSION: ${BUILD_CHISLE_VERSION:-3.12.1}
