@@ -269,6 +269,7 @@ sessions.
 - **UI password**: change `OPENCHAMBER_UI_PASSWORD` in `.env`, then
   `docker compose up -d`. Sessions and config are unaffected.
 - **UI port**: change `HARNESS_PORT` in `.env` and run `docker compose up -d`.
+- **Container name**: `HARNESS_CONTAINER_NAME` in `.env` (default `ai-harness`) — only needed when a second stack must coexist on one host.
 - **Git identity**: commits need a name and email. Set `GIT_USER_NAME` and
   `GIT_USER_EMAIL` in `.env` (applied on the first start, when `~/.gitconfig` has
   no identity yet), or configure it later from inside the container:
@@ -326,7 +327,7 @@ sessions.
   **Settings → General → Environment variables** so they persist in
   `environment.json` inside the data dir.
 - **Preset Switcher panel**: the `extensions/preset-switcher` OpenChamber
-  extension (rail panel, v1.6.1) lists every preset, shows per-seat
+  extension (rail panel, v1.6.3) lists every preset, shows per-seat
   model/effort/skills/MCPs, edits into a new preset via Save-as,
   deletes user presets, and applies with a managed-OpenCode reload.
   The container installs it on every start and live-mounts the source
@@ -440,8 +441,9 @@ REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
 Build args (tool pins, preset, small model) come from the environment or
 `.env`, same as Compose. `BUILD_` marks a build-only value — changing it does
 nothing until the image is rebuilt: `BUILD_OPENCODE_VERSION`,
-`BUILD_OPENCHAMBER_VERSION`, `BUILD_OMO_SLIM_VERSION`, `BUILD_BUN_VERSION`,
-`BUILD_YQ_VERSION`, `BUILD_HARNESS_VERSION`, `BUILD_PRESIDIO_REF`.
+`BUILD_OPENCHAMBER_VERSION`, `BUILD_OMO_SLIM_VERSION`, `BUILD_CHISLE_VERSION`,
+`BUILD_BUN_VERSION`, `BUILD_YQ_VERSION`, `BUILD_HARNESS_VERSION`,
+`BUILD_PRESIDIO_REF`.
 `OMO_SLIM_PRESET`, `HARNESS_SMALL_MODEL` and `HARNESS_SMALL_MODEL_VARIANT` stay
 unprefixed because the entrypoint also applies them at runtime; the old
 unprefixed pin names still work as fallbacks for one release.
@@ -517,6 +519,7 @@ mid-session.
 ├── seed/pii-plugin/            # harness-pii plugin: tokenise request copy, restore output, vault, /restore
 ├── extensions/preset-switcher/ # Preset Switcher rail panel (see its README)
 ├── extensions/pii-restore/     # token restore-view rail panel
+├── extensions/pii-audit/       # read-only audit-log rail panel (see extensions/codemap.md)
 ├── .opencode/skills/             # project skills for working on this repo (dev-only, not baked into the image)
 ├── data/home/                  # created on first run (gitignored)
 └── workspace/                  # default work directory (gitignored)

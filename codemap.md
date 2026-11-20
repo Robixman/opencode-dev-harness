@@ -46,7 +46,7 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `deploy/` | Production deployment bundle: image-only Compose file (harness + pii-analyzer), `.env` schema, and deployment guide — no build context, no repository files | [Guide](deploy/README.md) |
 | `docker/` | Presidio sidecar image definition, recognizer registry YAML (patterns + internal IDs) and NLP conf derivation (`en_core_web_lg` + `xx_ent_wiki_sm` fallback, syntactic components excluded, ORGANIZATION/MISC ignored) | no sub-map |
 | `seed/` | Image seed inputs: `my-preset-glm-skills` (default) + `default-go` orchestration presets, user-level skill preinstalls (`seed/skills/`), and `pii-plugin` no-build redaction plugin (baked to `/opt/harness/pii-plugin`, live-mounted) | no sub-map (preset + plugin READMEs) |
-| `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel + `pii-restore` restore-view panel (lookup-only `/restore` client) | [View Map](extensions/codemap.md) |
+| `extensions/` | Bundled OpenChamber guest extension(s): `preset-switcher` rail panel + `pii-restore` restore-view panel + read-only `pii-audit` audit-log reader | [View Map](extensions/codemap.md) |
 | `.opencode/` | Dev-only project skills for working on this repo (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`); never baked into the image | no sub-map (skill dirs only) |
 
 ### Root Assets
@@ -65,7 +65,9 @@ Packaging and operations repository for a single-container AI coding harness. It
 | `AGENTS.md` | Agent onboarding pointer: read this codemap before working, then the relevant folder map. |
 | `seed/project-preset.json` | Seed presets (`my-preset-glm-skills` default + `default-go`): orchestrator, oracle, explorer, designer, fixer, observer model/variant/skill/MCP matrix. |
 | `seed/skills/` | User-level skill preinstalls the seed presets reference (`research`, `codebase-design`, `diagnosing-bugs`, `domain-modeling`, `prototype`, `tdd`); copied into the image seed's `skills/`. |
-| `extensions/preset-switcher/` | `preset-switcher` rail panel (1.6.2): manifest + `panel/index.html`/`main.js` (IIFE, no build); in-panel scrollable Model/Effort popovers, full live model catalog via the entrypoint-published `preset-switcher-models.json` snapshot. Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
+| `extensions/preset-switcher/` | `preset-switcher` rail panel (1.6.3): manifest + `panel/index.html`/`main.js` (IIFE, no build); in-panel scrollable Model/Effort popovers, full live model catalog via the entrypoint-published `preset-switcher-models.json` snapshot. Baked to `/opt/harness/extensions/preset-switcher`, live-mounted over the image copy, folder-installed by the entrypoint. Full behavior: `extensions/preset-switcher/README.md`. |
+| `extensions/pii-restore/` | Restore-view rail panel: paste-scanned token lookup via the plugin loopback `/restore`, view-only overlay. |
+| `extensions/pii-audit/` | Read-only audit-log reader panel + host service over `~/.local/share/pii-plugin/audit.jsonl`. |
 | `.opencode/skills/` | Project skills (`docker-build-strategies`, `docker-compose-patterns`, `docker-project-foundations`) loaded by the orchestrator. |
 | `codemap.md` | This master entry point: repo-wide responsibility, design, flow, integration, and directory routing. |
 

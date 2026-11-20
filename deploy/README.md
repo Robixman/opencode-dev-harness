@@ -39,7 +39,8 @@ REGISTRY=ghcr.io/you ./scripts/build-images.sh 0.0.1 \
 ```
 
 Tool pins are build args (`BUILD_OPENCODE_VERSION`, `BUILD_OPENCHAMBER_VERSION`,
-`BUILD_OMO_SLIM_VERSION`, `BUILD_BUN_VERSION`, `BUILD_YQ_VERSION`,
+`BUILD_OMO_SLIM_VERSION`, `BUILD_CHISLE_VERSION`, `BUILD_BUN_VERSION`,
+`BUILD_YQ_VERSION`,
 `BUILD_HARNESS_VERSION`, `BUILD_PRESIDIO_REF`); `OMO_SLIM_PRESET`,
 `HARNESS_SMALL_MODEL` and `HARNESS_SMALL_MODEL_VARIANT` stay unprefixed because
 they are also runtime settings. For `build-images.sh`, set them
