@@ -7,7 +7,7 @@ Two containers that together run a complete OpenCode coding harness:
 | Component | Version | Role |
 |---|---|---|
 | [OpenCode](https://opencode.ai) | `2.3.2` (`@opencode/cli`) | the coding agent / TUI / server |
-| [OpenChamber](https://github.com/openchamber/openchamber) | `2.7.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
+| [OpenChamber](https://github.com/openchamber/openchamber) | `2.7.3` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
 | [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.7` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Chisle](https://github.com/JayPokale/Chisle) | `3.12.1` | always-on terse/YAGNI ruleset + `/chisle` skill + OpenCode v2 tool-output compression plugin |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
