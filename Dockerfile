@@ -10,7 +10,7 @@ FROM node:24-bookworm-slim
 # (OMO_SLIM_PRESET, HARNESS_SMALL_MODEL*) are also runtime env vars applied by
 # the entrypoint on every start.
 ARG BUILD_OPENCODE_VERSION=2.3.2
-ARG BUILD_OPENCHAMBER_VERSION=2.7.3
+ARG BUILD_OPENCHAMBER_VERSION=2.8.0
 ARG BUILD_OMO_SLIM_VERSION=3.0.7
 # Chisle: always-on terse/YAGNI ruleset + skills + OpenCode v2 tool-output
 # compression plugin (native `Plugin.define` entrypoint, shipped upstream in
