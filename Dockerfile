@@ -11,7 +11,7 @@ FROM node:24-bookworm-slim
 # the entrypoint on every start.
 ARG BUILD_OPENCODE_VERSION=2.3.2
 ARG BUILD_OPENCHAMBER_VERSION=2.8.0
-ARG BUILD_OMO_SLIM_VERSION=3.0.7
+ARG BUILD_OMO_SLIM_VERSION=3.0.8
 # Chisle: always-on terse/YAGNI ruleset + skills + OpenCode v2 tool-output
 # compression plugin (native `Plugin.define` entrypoint, shipped upstream in
 # 3.12.0). Installed into the seed at build time; the entrypoint re-runs the
@@ -138,7 +138,7 @@ RUN mkdir -p /opt/harness/seed/opencode /opt/harness/install-home \
     esac \
  && HOME=/opt/harness/install-home \
     OPENCODE_CONFIG_DIR=/opt/harness/seed/opencode \
-    oh-my-opencode-slim install --no-tui --background-subagents=yes --preset="${INSTALL_PRESET}" \
+    oh-my-opencode-slim install --no-tui --preset="${INSTALL_PRESET}" \
  && if [ "${OMO_SLIM_PRESET}" != "${INSTALL_PRESET}" ]; then \
       if jq -e --arg n "${OMO_SLIM_PRESET}" --slurpfile p /opt/harness/project-preset.json \
            '($p[0].presets // {}) | has($n)' /opt/harness/project-preset.json >/dev/null 2>&1; then \
