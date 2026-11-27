@@ -9,14 +9,14 @@ FROM node:24-bookworm-slim
 # effect until the image is rebuilt. ARGs without the prefix
 # (OMO_SLIM_PRESET, HARNESS_SMALL_MODEL*) are also runtime env vars applied by
 # the entrypoint on every start.
-ARG BUILD_OPENCODE_VERSION=2.3.2
-ARG BUILD_OPENCHAMBER_VERSION=2.8.0
+ARG BUILD_OPENCODE_VERSION=2.4.2
+ARG BUILD_OPENCHAMBER_VERSION=2.8.1
 ARG BUILD_OMO_SLIM_VERSION=3.0.8
 # Chisle: always-on terse/YAGNI ruleset + skills + OpenCode v2 tool-output
 # compression plugin (native `Plugin.define` entrypoint, shipped upstream in
 # 3.12.0). Installed into the seed at build time; the entrypoint re-runs the
 # pinned installer on every start to refresh existing homes.
-ARG BUILD_CHISLE_VERSION=3.12.1
+ARG BUILD_CHISLE_VERSION=3.14.2
 ARG OMO_SLIM_PRESET=my-preset-glm-skills
 ARG BUILD_BUN_VERSION=1.4.4
 # mikefarah/yq: pinned single-binary YAML processor (jq-style syntax). The
@@ -28,7 +28,7 @@ ARG BUILD_BUN_VERSION=1.4.4
 ARG BUILD_YQ_VERSION=4.54.3
 # Stack version: keep the default in sync with the VERSION file. Baked into
 # the image as an OCI label and /opt/harness/VERSION.
-ARG BUILD_HARNESS_VERSION=0.1.0
+ARG BUILD_HARNESS_VERSION=0.1.1
 # Default small model baked into the seed config (session titles + background
 # tasks). Without it OpenChamber tier-scans the session provider, which is
 # where `gpt-6-luna` came from. Runtime `HARNESS_SMALL_MODEL*` env vars
