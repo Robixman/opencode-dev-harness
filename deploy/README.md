@@ -116,6 +116,12 @@ docker compose up -d     # recreates containers, keeps bind-mounted state
 Rollback is the same with the previous versioned references — state is
 forward-compatible because the entrypoint only fills in missing config.
 
+OpenChamber's in-app update also works inside the production container: it
+installs the new version over the old one in the container's filesystem and a
+watcher restarts the container onto it (`restart: unless-stopped`). That update
+is lost on the next `pull` + `up -d` recreation — make it permanent by shipping
+a new image with a bumped pin.
+
 ## Health and troubleshooting
 
 ```bash

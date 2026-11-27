@@ -243,6 +243,26 @@ Updating the image keeps all state: the entrypoint only seeds missing files and
 never rewrites `opencode.json`, `oh-my-opencode-slim.json`, `auth.json` or
 sessions.
 
+### Updating OpenChamber from the UI
+
+The in-app update dialog works inside the container. Clicking Update runs
+`npm install -g @openchamber/web@<version>` in the container (the image grants
+the runtime user write access to npm's global dirs for exactly that install),
+a background watcher notices the on-disk version changed, and the container
+restarts onto the new version — the dialog reloads when the server comes back.
+Follow it in `docker compose logs -f harness` (`[harness][update-watch]`).
+
+Caveats:
+
+- The update lives in the container's filesystem, not the image. A rebuild or
+  `docker compose up -d --build` (or `down` + `up -d --build`) recreates the
+  container and returns to the pinned `BUILD_OPENCHAMBER_VERSION`; bump that pin
+  in `.env` when you want a self-update to become permanent.
+- A newer OpenChamber may need a newer OpenCode. When the pinned OpenCode is too
+  old the update is refused with that message; bump `BUILD_OPENCODE_VERSION` and
+  rebuild.
+- The update needs outbound npm registry access from the container.
+
 ## Configuration notes
 
 - **OpenCode config**: `./data/home/.config/opencode/opencode.json` (JSONC is
@@ -430,6 +450,7 @@ copy, set `HARNESS_PII_MODE=enforce` plus key material in `.env`, and
 | Git says "dubious ownership" in the workspace | The image sets `safe.directory = *` in `~/.gitconfig`; if you replaced it, add that entry. |
 | Chisle rule text or `/chisle` missing after an upgrade | The entrypoint re-runs the pinned installer on every start; check the boot log for `chisle ruleset/skills/plugin present`. If it says the refresh failed, run `docker compose exec --user harness harness chisle --only opencode` (resolves the config root like the plugin does). The ruleset block lives in `~/.config/opencode/AGENTS.md` between the `<!-- chisle-begin -->` / `<!-- chisle-end -->` fence. |
 | `git commit` fails: "Please tell me who you are" | Set `GIT_USER_NAME`/`GIT_USER_EMAIL` in `.env`, or run `git config --global user.name/user.email` in the container. |
+| UI update dialog spins forever, never applies | Used to happen: the update install died silently on `EACCES` (root-owned npm dirs) and the server never restarted. Fixed — the image now grants the runtime user npm global write access and the entrypoint runs an apply watcher. If it recurs, check `docker compose logs -f harness` for `[harness][update-watch]` and npm registry reachability from the container. |
 
 ## Production deployment
 

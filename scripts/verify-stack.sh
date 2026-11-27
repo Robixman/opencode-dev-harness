@@ -368,6 +368,26 @@ if [ "$container_version" != "$STACK_VERSION" ]; then
   exit 1
 fi
 
+echo "== OpenChamber self-update surface"
+compose exec -T --user harness "$SERVICE" sh -c '
+  set -e
+  # The UI update route re-runs `npm install -g @openchamber/web@<version>`
+  # as the unprivileged harness user with output discarded: without write
+  # access to npm global dirs the install dies on EACCES, silent to the UI.
+  touch /usr/local/lib/node_modules/.npm-write-test
+  rm -f /usr/local/lib/node_modules/.npm-write-test
+  touch /usr/local/bin/.npm-write-test
+  rm -f /usr/local/bin/.npm-write-test
+  test -w /usr/local/lib/node_modules/@openchamber/web
+  jq -e ".version" /usr/local/lib/node_modules/@openchamber/web/package.json >/dev/null
+'
+echo "npm global prefix writable by harness (self-update install path)"
+if ! compose logs --no-color "$SERVICE" 2>/dev/null | grep -q '\[harness\]\[update-watch\]'; then
+  echo "OpenChamber update watcher did not start (no [harness][update-watch] log line)" >&2
+  exit 1
+fi
+echo "update watcher running"
+
 echo "== seeded configuration"
 compose exec -T --user harness "$SERVICE" sh -c '
   set -e
@@ -813,6 +833,23 @@ if ! grep -q 'preset_switcher_models_main' scripts/*entrypoint.sh ||
   exit 1
 fi
 echo "entrypoint model catalog snapshot hook present"
+
+# OpenChamber self-update apply chain: the image must grant npm global write
+# access to the runtime user (or the UI update install dies on EACCES), and the
+# entrypoint must run the watcher that restarts the container onto the new
+# on-disk version (or the update dialog waits for a version change that never
+# comes).
+if ! grep -q 'chown harness:harness /usr/local/lib/node_modules /usr/local/bin' Dockerfile ||
+  ! grep -q 'chown -R harness:harness /usr/local/lib/node_modules/@openchamber' Dockerfile; then
+  echo "Dockerfile is missing the harness-owned npm global dirs for the UI self-update" >&2
+  exit 1
+fi
+if ! grep -q 'update_watch_main' scripts/docker-entrypoint.sh ||
+  ! grep -q '( update_watch_main ) &' scripts/docker-entrypoint.sh; then
+  echo "entrypoint is missing the OpenChamber self-update apply watcher" >&2
+  exit 1
+fi
+echo "OpenChamber self-update chain present (npm prefix ownership + apply watcher)"
 
 auth_rc=0
 compose exec -T --user harness "$SERVICE" sh -c 'test -f "$HOME/.config/openchamber/github-auth.json"' || auth_rc=$?

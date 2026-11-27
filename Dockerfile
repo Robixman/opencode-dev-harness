@@ -117,6 +117,16 @@ RUN npm install --global --no-fund --no-audit \
  && node -e "require('/usr/local/lib/node_modules/@openchamber/web/node_modules/yaml/dist/index.js')" \
  && /usr/local/lib/node_modules/oh-my-opencode-slim/node_modules/@ast-grep/cli/ast-grep --version
 
+# OpenChamber UI self-update support: the in-app update route re-runs
+# `npm install -g @openchamber/web@<version>` as the unprivileged harness
+# user (output discarded, detached), so npm needs harness-writable global
+# directories. Scoped to exactly what that install touches: npm's global
+# root (staging dirs), the bin dir it relinks, and the @openchamber scope
+# tree. Every other CLI stays root-owned. Without this the UI update dies
+# on EACCES with no log anywhere and the dialog just waits forever.
+RUN chown harness:harness /usr/local/lib/node_modules /usr/local/bin \
+ && chown -R harness:harness /usr/local/lib/node_modules/@openchamber
+
 # Generate the oh-my-opencode-slim starter config at build time. The entrypoint
 # copies it into a fresh config volume and never overwrites existing files.
 # A throwaway HOME keeps the runtime home clean during the build.

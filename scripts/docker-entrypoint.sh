@@ -1301,6 +1301,49 @@ preset_switcher_models_main() {
   return 0
 }
 
+# --- 4e. background OpenChamber self-update apply watcher -----------------
+update_watch_log() { printf '[harness][update-watch] %s\n' "$*"; }
+
+# OpenChamber's in-app update works in containers by re-running
+# `npm install -g @openchamber/web@<version>` as this unprivileged user
+# (output discarded, detached) and deliberately keeping the server online:
+# applying the new files is the container's job. The image grants npm write
+# access to its global prefix, so that install succeeds; this watcher then
+# notices the on-disk version no longer matches the running one and stops
+# PID 1. Compose `restart: unless-stopped` starts the container again on
+# the new version, and the update dialog (which polls update-check) sees
+# the new currentVersion and reloads. Fail-open: no readable package.json,
+# jq, or pgrep means the watcher idles and the update stays on disk until
+# the next manual restart.
+update_watch_main() {
+  command -v jq >/dev/null 2>&1 || { update_watch_log "jq unavailable; watcher idle"; return 0; }
+  command -v pgrep >/dev/null 2>&1 || { update_watch_log "pgrep unavailable; watcher idle"; return 0; }
+  pkg_json="$(npm root -g 2>/dev/null)/@openchamber/web/package.json"
+  [ -r "$pkg_json" ] || { update_watch_log "no ${pkg_json}; watcher idle"; return 0; }
+  running="$(jq -r '.version // empty' "$pkg_json" 2>/dev/null || true)"
+  [ -n "$running" ] || { update_watch_log "cannot read OpenChamber version; watcher idle"; return 0; }
+  update_watch_log "watching for on-disk OpenChamber updates (running ${running})"
+  while :; do
+    sleep 15
+    on_disk="$(jq -r '.version // empty' "$pkg_json" 2>/dev/null || true)"
+    [ -n "$on_disk" ] || continue
+    [ "$on_disk" != "$running" ] || continue
+    # Never restart onto a half-replaced tree: wait for the detached npm
+    # install (update route or manual) to finish before stopping PID 1.
+    if pgrep -f 'npm (install|i) .*@openchamber/web' >/dev/null 2>&1; then
+      continue
+    fi
+    update_watch_log "OpenChamber ${running} -> ${on_disk} installed; restarting container to apply"
+    sleep 2
+    kill -TERM 1 2>/dev/null || true
+    # If the server ignores TERM, stop_grace_period escalates to KILL; the
+    # fallback below covers a PID 1 that neither exits nor is reaped.
+    sleep 30
+    kill -KILL 1 2>/dev/null || true
+    return 0
+  done
+}
+
 
 # --- 5. start -------------------------------------------------------------
 if [ "$#" -gt 0 ]; then
@@ -1352,5 +1395,9 @@ log "starting OpenChamber on http://${OPENCHAMBER_HOST}:${OPENCHAMBER_PORT}"
 # Fail-open: folder-install the PII Audit Log reader panel (audit.jsonl tail
 # reader + reveal switch over the same loopback forwarder as PII Restore).
 ( pii_audit_main ) &
+
+# Fail-open: apply OpenChamber UI self-updates by restarting the container
+# once `npm install -g` has replaced the on-disk copy (see 4e above).
+( update_watch_main ) &
 
 exec openchamber serve --host "$OPENCHAMBER_HOST" --port "$OPENCHAMBER_PORT" --foreground
