@@ -112,6 +112,39 @@ if [ -f "$PRESET_SRC" ] && [ -f "$PRESET_TARGET" ] \
 fi
 unset PRESET_SRC PRESET_TARGET
 
+# --- 3a-1. preseeded preset marker for the preset-switcher panel ------------
+# The panel is sandboxed to reads under ~/.config/openchamber/**, so it cannot
+# see which presets the image baked. Publish their names here: the panel offers
+# in-place Save and delete only for user-made presets, and refuses the ones the
+# entrypoint restores on every start. Atomic (tmp + mv). Fail-open: no jq, no
+# source, or an empty result leaves any previous marker untouched, never deleted.
+PRESEEDED_MARKER="$OPENCHAMBER_DATA_DIR/preset-switcher-preseeded.json"
+PRESEEDED_SOURCES=""
+for _preseeded_src in "$SEED_DIR/oh-my-opencode-slim.json" /opt/harness/project-preset.json; do
+  if [ -f "$_preseeded_src" ]; then
+    PRESEEDED_SOURCES="$PRESEEDED_SOURCES $_preseeded_src"
+  fi
+done
+if [ -n "$PRESEEDED_SOURCES" ] && command -v jq >/dev/null 2>&1; then
+  if jq -s '{ version: 1, names: ((map(.presets // {})) | add | keys) }' \
+       $PRESEEDED_SOURCES \
+       >"$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp" 2>/dev/null \
+     && jq -e '(.names | length) > 0' \
+       "$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp" >/dev/null 2>&1; then
+    chmod 600 "$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp" 2>/dev/null || true
+    if mv -f "$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp" "$PRESEEDED_MARKER" 2>/dev/null; then
+      log "published preset-switcher preseeded preset list"
+    else
+      rm -f "$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp"
+      log "warning: could not publish the preseeded preset list; leaving any previous marker as is"
+    fi
+  else
+    rm -f "$OPENCHAMBER_DATA_DIR/.preset-switcher-preseeded.json.tmp"
+    log "warning: could not publish the preseeded preset list; leaving any previous marker as is"
+  fi
+fi
+unset PRESEEDED_MARKER PRESEEDED_SOURCES _preseeded_src
+
 # --- 3a-2. OMO_SLIM_PRESET runtime pin --------------------------------------
 # OMO_SLIM_PRESET is a build arg (it selects the seed's baked preset), and when
 # also passed as a container env var it becomes a declarative runtime pin: the

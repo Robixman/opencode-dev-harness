@@ -23,9 +23,15 @@
   var SKILL_DIRS = ['.opencode/skills', '.agents/skills', '~/.config/opencode/skills', '~/.agents/skills', '~/.claude/skills'];
   var SKILLS_INSTALLED_SOURCES = '~/.config/openchamber/skills-installed-sources.json';
   var OPT_CAP = 300;
-  var BUILD = '1.6.3';
+  var BUILD = '1.7.0';
   var CUSTOM_VALUE = '__ps_custom__';
-  var BUILTIN_PRESETS = ['openai', 'opencode-go', 'default-go'];
+  // Preseeded = shipped by the image (installer presets + seed-file presets).
+  // The entrypoint publishes the live list to PRESEEDED_MARKER; this constant
+  // is only the fail-open fallback for when that marker is missing (e.g. a
+  // live-mounted panel running on an older image), so it must list every name
+  // the current seed ships.
+  var PRESEEDED_MARKER = '~/.config/openchamber/preset-switcher-preseeded.json';
+  var PRESEEDED_FALLBACK = ['openai', 'opencode-go', 'default-go', 'my-preset-glm-skills'];
 
   /* ------------------------------------------------------------------ *
    * Minimal host client (dependency-free connectHost equivalent).
@@ -258,6 +264,8 @@
     busy: false,
     saveAsName: '',
     saveAsError: '',
+    saveError: '',
+    preseeded: PRESEEDED_FALLBACK.slice(), // replaced by the entrypoint marker when readable
     deleteArmed: false,
     deleteError: '',
     openSeats: {},
@@ -339,17 +347,35 @@
     return Object.keys(doc.presets);
   }
 
-  function isProtectedPreset(name) {
-    return BUILTIN_PRESETS.indexOf(String(name)) !== -1;
+  function isPreseededPreset(name) {
+    var list = state.preseeded && state.preseeded.length ? state.preseeded : PRESEEDED_FALLBACK;
+    return list.indexOf(String(name)) !== -1;
+  }
+
+  // How many other presets extend `name` (flat form or wrapped `agents`
+  // form); overriding a base silently changes them too, so the Save card
+  // reports the count instead of gating.
+  function extendsCount(name) {
+    if (!state.doc || !isPlainObject(state.doc.presets)) return 0;
+    var n = 0;
+    Object.keys(state.doc.presets).forEach(function (k) {
+      if (k === String(name)) return;
+      var p = state.doc.presets[k];
+      if (!isPlainObject(p)) return;
+      if (p.extends === String(name)) n += 1;
+      else if (isPlainObject(p.agents) && p.agents.extends === String(name)) n += 1;
+    });
+    return n;
   }
 
   // Why this preset cannot be deleted right now, or null when allowed.
-  // Built-ins are never deletable; the active preset needs another preset
-  // applied first so the active pointer never moves on delete.
+  // Preseeded presets are restored by the entrypoint on every start, so
+  // deleting one would only seem to work; the active preset needs another
+  // preset applied first so the active pointer never moves on delete.
   function deleteBlockReason() {
     if (!state.doc || !state.selected) return { disabled: true, hint: '' };
-    if (isProtectedPreset(state.selected)) {
-      return { disabled: true, hint: 'Built-in presets can’t be deleted.' };
+    if (isPreseededPreset(state.selected)) {
+      return { disabled: true, hint: 'Preseeded presets can’t be deleted — they ship with the image.' };
     }
     if (state.doc.preset === state.selected) {
       return { disabled: true, hint: 'Apply another preset first.' };
@@ -1780,12 +1806,17 @@
   function touchDraft() {
     state.dirty = true;
     state.applyArmed = false;
+    state.saveError = '';
     refreshDirtyUI();
   }
 
   function refreshDirtyUI() {
     var saveBtn = document.getElementById('ps-saveas');
     if (saveBtn) saveBtn.disabled = state.busy || !state.dirty;
+    // Same live-enable for the in-place Save button; it renders once per
+    // render, so typing must reach it without a re-render too.
+    var saveInPlace = document.getElementById('ps-save');
+    if (saveInPlace) saveInPlace.disabled = state.busy || !state.dirty;
     var applyBtn = document.getElementById('ps-apply');
     if (applyBtn && !state.busy) applyBtn.textContent = 'Apply';
     state.applyStatus = '';
@@ -1864,6 +1895,27 @@
     render();
   }
 
+  // Preseeded-preset provenance, published by the entrypoint. Fail-open:
+  // any error or malformed marker keeps the fallback list.
+  function loadPreseeded() {
+    return readFile(PRESEEDED_MARKER)
+      .then(function (content) {
+        if (!content || content.length > FILE_CHAR_LIMIT) return;
+        var parsed;
+        try {
+          parsed = JSON.parse(content);
+        } catch (err) {
+          return;
+        }
+        if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.names)) return;
+        var names = parsed.names.filter(function (n) {
+          return typeof n === 'string' && n;
+        });
+        if (names.length > 0) state.preseeded = names;
+      })
+      .catch(function () {});
+  }
+
   function load() {
     state.phase = 'loading';
     state.notice = null;
@@ -1871,41 +1923,44 @@
     state.deleteArmed = false;
     state.deleteError = '';
     render();
-    readFile(PRESET_JSON)
-      .then(function (content) {
-        finishLoad(PRESET_JSON, content, false);
-      })
-      .catch(function (err) {
-        if (err && (err.code === 'HOST_UNAVAILABLE' || err.code === 'HOST_TIMEOUT')) {
-          enterDemo(friendlyError(err));
-          return;
-        }
-        if (err && err.code === 'NOT_FOUND') {
-          readFile(PRESET_JSONC)
-            .then(function (content) {
-              finishLoad(PRESET_JSONC, content, true);
-            })
-            .catch(function (inner) {
-              if (inner && inner.code === 'NOT_FOUND') {
+    // Provenance first, so gating never renders against a stale fallback.
+    loadPreseeded().then(function () {
+      readFile(PRESET_JSON)
+        .then(function (content) {
+          finishLoad(PRESET_JSON, content, false);
+        })
+        .catch(function (err) {
+          if (err && (err.code === 'HOST_UNAVAILABLE' || err.code === 'HOST_TIMEOUT')) {
+            enterDemo(friendlyError(err));
+            return;
+          }
+          if (err && err.code === 'NOT_FOUND') {
+            readFile(PRESET_JSONC)
+              .then(function (content) {
+                finishLoad(PRESET_JSONC, content, true);
+              })
+              .catch(function (inner) {
+                if (inner && inner.code === 'NOT_FOUND') {
+                  state.phase = 'error';
+                  setNotice('warning', 'No preset file yet', 'Looked for ' + PRESET_JSON + ' and ' + PRESET_JSONC + '. Create one, then reopen this panel.');
+                  render();
+                  return;
+                }
+                if (inner && (inner.code === 'HOST_UNAVAILABLE' || inner.code === 'HOST_TIMEOUT')) {
+                  enterDemo(friendlyError(inner));
+                  return;
+                }
                 state.phase = 'error';
-                setNotice('warning', 'No preset file yet', 'Looked for ' + PRESET_JSON + ' and ' + PRESET_JSONC + '. Create one, then reopen this panel.');
+                setNotice('error', 'Could not read the preset file', friendlyError(inner));
                 render();
-                return;
-              }
-              if (inner && (inner.code === 'HOST_UNAVAILABLE' || inner.code === 'HOST_TIMEOUT')) {
-                enterDemo(friendlyError(inner));
-                return;
-              }
-              state.phase = 'error';
-              setNotice('error', 'Could not read the preset file', friendlyError(inner));
-              render();
-            });
-          return;
-        }
-        state.phase = 'error';
-        setNotice('error', 'Could not read the preset file', friendlyError(err));
-        render();
-      });
+              });
+            return;
+          }
+          state.phase = 'error';
+          setNotice('error', 'Could not read the preset file', friendlyError(err));
+          render();
+        });
+    });
   }
 
   function finishLoad(path, content, isJsonc) {
@@ -1957,6 +2012,7 @@
     state.deleteArmed = false;
     state.deleteError = '';
     state.saveAsError = '';
+    state.saveError = '';
     syncOptionsFromDoc();
     enrichOptions();
     if (typeof parsed.preset !== 'string' || !parsed.presets[parsed.preset]) {
@@ -2052,7 +2108,7 @@
       return;
     }
     if (state.doc.presets[name]) {
-      state.saveAsError = '“' + name + '” already exists. Pick a fresh name — saving over it is not allowed.';
+      state.saveAsError = '“' + name + '” already exists. Pick a fresh name, or use Save to overwrite your own presets.';
       render();
       return;
     }
@@ -2116,6 +2172,90 @@
       .catch(function (err) {
         state.busy = false;
         state.saveAsError = friendlyError(err);
+        render();
+      });
+  }
+
+  // In-place save, offered for user-made presets only: preseeded ones are the
+  // image's contract (the entrypoint restores missing ones on every start),
+  // so they can only be copied via Save as. Overriding the active preset
+  // also requests a reload, exactly like Apply; a non-active override does
+  // not, since the file is only read when OpenCode starts or reloads.
+  function saveInPlace() {
+    state.saveError = '';
+    if (!state.draft || !state.selected) return;
+    if (isPreseededPreset(state.selected)) {
+      state.saveError = '“' + state.selected + '” comes with the image — save a copy under a new name below.';
+      render();
+      return;
+    }
+    var errors = collectDraftErrors();
+    if (errors.length > 0) {
+      state.saveError = errors[0];
+      try {
+        var m = /^([^:]+):/.exec(errors[0] || '');
+        if (m && m[1] && state.draft && state.draft[m[1]]) state.openSeats[m[1]] = true;
+      } catch (err) {}
+      render();
+      return;
+    }
+    var name = state.selected;
+    var next = deepClone(state.doc);
+    if (!isPlainObject(next.presets)) next.presets = {};
+    next.presets[name] = buildPresetFromDraft();
+    var active = next.preset === name;
+    var payload = serializeDoc(next);
+    if (state.demo) {
+      state.doc = next;
+      state.edit = false;
+      state.draft = null;
+      state.newSeats = [];
+      state.removedSeats = {};
+      state.openSeats = {};
+      state.dirty = false;
+      state.applyArmed = false;
+      state.deleteArmed = false;
+      state.deleteError = '';
+      syncOptionsFromDoc();
+      setNotice('success', 'Preview saved', '“' + name + '” was updated in this preview only. Nothing was written to disk.');
+      toast('success', 'Preview: preset “' + name + '” saved.');
+      render();
+      return;
+    }
+    state.busy = true;
+    render();
+    writeFile(state.filePath || PRESET_JSON, payload)
+      .then(function () {
+        if (!active) return null;
+        var trigger = JSON.stringify({ at: new Date().toISOString(), preset: name }) + '\n';
+        return writeFile(RELOAD_TRIGGER, trigger);
+      })
+      .then(function () {
+        state.busy = false;
+        state.doc = next;
+        state.edit = false;
+        state.draft = null;
+        state.newSeats = [];
+        state.removedSeats = {};
+        state.openSeats = {};
+        state.dirty = false;
+        state.applyArmed = false;
+        state.deleteArmed = false;
+        state.deleteError = '';
+        state.saveAsName = '';
+        state.saveAsError = '';
+        syncOptionsFromDoc();
+        state.applyStatus = active
+          ? '“' + name + '” saved. Reload requested — OpenChamber picks it up shortly.'
+          : '“' + name + '” saved. Apply it below to make its seats live.';
+        state.applyTone = 'success';
+        setNotice(null);
+        toast('success', 'Preset “' + name + '” saved.');
+        render();
+      })
+      .catch(function (err) {
+        state.busy = false;
+        state.saveError = friendlyError(err);
         render();
       });
   }
@@ -2324,7 +2464,7 @@
     var eyebrow = el('p', 'eyebrow', 'oh-my-opencode-slim');
     text.appendChild(eyebrow);
     text.appendChild(el('h1', null, 'Preset Switcher'));
-    text.appendChild(el('p', null, 'Pick the active agent lineup, inspect every seat, and save tuned copies.'));
+    text.appendChild(el('p', null, 'Pick the active agent lineup, inspect every seat, and save or overwrite your own presets.'));
     hero.appendChild(text);
     wrap.appendChild(hero);
   }
@@ -2408,6 +2548,7 @@
       state.applyTone = '';
       state.saveAsName = '';
       state.saveAsError = '';
+      state.saveError = '';
       render();
     });
     label.appendChild(select);
@@ -2968,6 +3109,7 @@
     state.applyArmed = false;
     state.saveAsName = '';
     state.saveAsError = '';
+    state.saveError = '';
     ensureDraftValuesInOpts();
     render();
   }
@@ -2982,6 +3124,7 @@
     state.applyArmed = false;
     state.saveAsName = '';
     state.saveAsError = '';
+    state.saveError = '';
     render();
   }
 
@@ -3061,17 +3204,49 @@
         cancelEdit();
       });
       actions.appendChild(discard);
-      if (state.dirty) actions.appendChild(el('span', 'card-sub', 'Unsaved edits — Save as below, or discard.'));
+      if (state.dirty) actions.appendChild(el('span', 'card-sub', 'Unsaved edits — save below, or discard.'));
       section.appendChild(actions);
     }
     wrap.appendChild(section);
+  }
+
+  function renderSaveInPlace(wrap) {
+    if (!state.edit || !state.selected) return;
+    var card = el('section', 'card tight');
+    card.appendChild(el('h2', 'card-title', 'Save changes'));
+    if (isPreseededPreset(state.selected)) {
+      card.appendChild(el('p', 'card-sub', '“' + state.selected + '” comes with the image and stays pristine — keep your edits under a new name below.'));
+      wrap.appendChild(card);
+      return;
+    }
+    var row = el('div', 'row');
+    var btn = el('button', 'btn btn-primary', 'Save');
+    btn.type = 'button';
+    btn.id = 'ps-save';
+    btn.disabled = state.busy || !state.dirty;
+    btn.title = 'Update “' + state.selected + '” in place.';
+    btn.addEventListener('click', function () {
+      saveInPlace();
+    });
+    row.appendChild(btn);
+    var hint = 'Updates “' + state.selected + '” in place.';
+    var ext = extendsCount(state.selected);
+    if (ext > 0) hint += ' ' + (ext === 1 ? 'One preset extends' : ext + ' presets extend') + ' it and picks the change up on its next apply or reload.';
+    row.appendChild(el('span', 'card-sub', hint));
+    card.appendChild(row);
+    if (state.saveError) {
+      var errBox = el('div', 'field-error', state.saveError);
+      errBox.id = 'ps-save-error';
+      card.appendChild(errBox);
+    }
+    wrap.appendChild(card);
   }
 
   function renderSaveAs(wrap) {
     if (!state.edit) return;
     var card = el('section', 'card tight');
     card.appendChild(el('h2', 'card-title', 'Save as new preset'));
-    card.appendChild(el('p', 'card-sub', 'Edits can only be kept under a new name. Existing presets are never overwritten.'));
+    card.appendChild(el('p', 'card-sub', 'Keep the edits as a separate preset. Preseeded names are never overwritten.'));
     var row = el('div', 'row');
     var nameInput = document.createElement('input');
     nameInput.type = 'text';
@@ -3162,6 +3337,7 @@
     }
     renderPresetCard(wrap);
     renderSeats(wrap);
+    renderSaveInPlace(wrap);
     renderSaveAs(wrap);
     renderApplyBar(wrap);
     buildDatalists(wrap);
@@ -3212,7 +3388,10 @@
         updateDatalists: updateDatalists,
         startEdit: startEdit,
         render: render,
-        isProtectedPreset: isProtectedPreset,
+        isPreseededPreset: isPreseededPreset,
+        extendsCount: extendsCount,
+        loadPreseeded: loadPreseeded,
+        saveInPlace: saveInPlace,
         deleteBlockReason: deleteBlockReason,
         requestDelete: requestDelete,
         performDelete: performDelete,
@@ -3232,7 +3411,7 @@
 
   function boot() {
     try {
-      if (typeof console !== 'undefined' && console.info) console.info('[ps] build 1.6.3');
+      if (typeof console !== 'undefined' && console.info) console.info('[ps] build ' + BUILD);
     } catch (err) {}
     if (typeof window !== 'undefined') {
       window.addEventListener('message', onHostMessage);

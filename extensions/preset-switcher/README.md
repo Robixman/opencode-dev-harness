@@ -23,11 +23,23 @@ copies — without touching the terminal.
   comma-separated skills / skills-add / skills-remove / MCP fields
   (clear the field to see all suggestions).
   Seats can be added (`+ Add seat`) and removed. Typing never steals
-  focus; the Save-as button enables as soon as the draft is dirty.
+  focus; the Save and Save-as buttons enable as soon as the draft is dirty.
+- **Save** (in-place) writes the edited draft back over the *selected*
+  preset. Offered only for presets not preseeded by the image
+  (user-created ones); a preseeded preset shows a note pointing to
+  Save as. Overriding the currently active preset also writes the
+  reload-request trigger (same as Apply); overriding a non-active
+  preset does not. A small hint reports how many other presets
+  `extend` the one being overridden, since they pick the change up
+  on their next apply or reload.
 - **Save as** writes the edited draft under a new preset name only.
   Names must match `^[A-Za-z0-9-_]+$`, existing names are refused, and
   the active `preset` pointer is left untouched. Top-level keys such as
   `$schema` are preserved.
+- **Delete** removes the selected preset. Presets preseeded by the
+  image are refused — they are part of the image's seed (the seed-file
+  ones are even re-added on every start) — and the hint says so.
+  Delete never moves the active `preset` pointer.
 - **Apply bar** (sticky bottom) writes `preset: "<selected>"` back to
   the preset file, then writes a reload-request trigger to
   `~/.config/openchamber/preset-switcher-reload-requested` containing
@@ -53,6 +65,17 @@ atomic tmp+`mv`, mode `0600`, fail-open) from ``opencode api get
 providers. The panel merges that list into the Model dropdown
 alongside preset-used models and `opencode.json` providers; a
 missing or stale snapshot simply falls back to the file-based values.
+
+## Preseeded preset list
+
+The panel also needs to tell presets baked by the image from the ones
+you made. The entrypoint publishes
+`$OPENCHAMBER_DATA_DIR/preset-switcher-preseeded.json`
+(`{ "version": 1, "names": ["default-go", …] }`, atomic tmp+`mv`, mode
+`0600`, fail-open) from the image's seed presets on every start. The
+panel reads it to refuse in-place Save and Delete on those names; if
+the marker is missing it falls back to a built-in list of the known
+seed names.
 
 ## Files
 

@@ -415,6 +415,10 @@ compose exec -T --user harness "$SERVICE" sh -c '
   grep -q 'chisle-begin' "$HOME/.config/opencode/AGENTS.md"
   test -f "$HOME/.config/opencode/skills/chisle/SKILL.md"
   test -d "$HOME/.config/openchamber"
+  # Preseeded preset marker: the panel reads it to refuse overriding the
+  # image presets. Shape/contains only, so seed growth does not break it.
+  jq -e ".version == 1 and (.names | index(\"default-go\") and index(\"my-preset-glm-skills\"))" \
+    "$HOME/.config/openchamber/preset-switcher-preseeded.json" >/dev/null
 '
 echo "config seed present (presets: default-go + my-preset-glm-skills; user-level skills preinstalled; chisle ruleset + v2 plugin)"
 
@@ -745,6 +749,9 @@ compose exec -T --user harness "$SERVICE" sh -c '
   set -e
   test -f "$HOME/.config/opencode/oh-my-opencode-slim.json"
   jq -e ".presets[\"default-go\"] and .presets[\"my-preset-glm-skills\"]" "$HOME/.config/opencode/oh-my-opencode-slim.json" >/dev/null
+  # The entrypoint republishes the preseeded marker on every start.
+  jq -e ".version == 1 and (.names | index(\"default-go\") and index(\"my-preset-glm-skills\"))" \
+    "$HOME/.config/openchamber/preset-switcher-preseeded.json" >/dev/null
   test -f "$HOME/.config/opencode/skills/tdd/SKILL.md"
   # Chisle files must survive recreation (entrypoint refresh re-applies them).
   test -f "$HOME/.config/opencode/plugins/chisle/index.js"
@@ -833,6 +840,13 @@ if ! grep -q 'preset_switcher_models_main' scripts/*entrypoint.sh ||
   exit 1
 fi
 echo "entrypoint model catalog snapshot hook present"
+
+if ! grep -q 'preset-switcher-preseeded.json' scripts/*entrypoint.sh ||
+  ! grep -q 'published preset-switcher preseeded preset list' scripts/*entrypoint.sh; then
+  echo "entrypoint is missing the preset-switcher preseeded preset marker hook" >&2
+  exit 1
+fi
+echo "entrypoint preseeded preset marker hook present"
 
 # OpenChamber self-update apply chain: the image must grant npm global write
 # access to the runtime user (or the UI update install dies on EACCES), and the

@@ -7,9 +7,10 @@ is a rail-panel extension (guest manifest `apiVersion: 1`, no service, no
 network) that manages oh-my-opencode-slim presets: it lists every preset in
 `~/.config/opencode/oh-my-opencode-slim.json` (`.jsonc` fallback), shows one
 expandable seat card per agent (model + effort badge, skills/MCP chips), edits
-seats inside collapsible cards, saves edits only under a new name (Save-as),
-deletes user-created presets (built-ins `openai`/`opencode-go`/`default-go`
-and the active preset are protected), and applies the selected preset by
+seats inside collapsible cards, saves a user-made preset in place (Save) or
+under a new name (Save-as), deletes user-created presets (presets the image
+preseeds are protected, as is the active
+preset), and applies the selected preset by
 rewriting the file plus a reload-trigger the entrypoint watches. Panel detail
 (including the installed-only skill sources and per-seat remove lists) lives
 in `preset-switcher/README.md`.
@@ -87,12 +88,17 @@ This map covers packaging and wiring only.
    badges and expandable Skills/MCPs; native `<select>` for single-value
    Model/Effort (plus `(custom…)` free text), checkbox multi-select
    dropdowns for comma fields.
-3. **Save-as** — draft validation, name `^[A-Za-z0-9-_]+$`, existing names
+3. **Save** — writes the edited draft in place over the selected preset when
+   it is not preseeded by the image; preseeded presets are refused (Save-as is
+   offered instead). Overriding the active preset also writes the reload
+   trigger; a `extends` count hint reports inheritors.
+4. **Save-as** — draft validation, name `^[A-Za-z0-9-_]+$`, existing names
    refused; writes the file, selects the new preset, never touches active.
-4. **Delete** — two-click confirm; blocked for built-ins and the active
-   preset; removes the key, writes the file, falls back to the active (or
-   first) preset. Never writes the reload trigger.
-5. **Apply** — writes `preset = <selected>`, then the trigger file
+5. **Delete** — two-click confirm; blocked for preseeded presets (the
+   entrypoint restores them) and the active preset; removes the key, writes
+   the file, falls back to the active (or first) preset. Never writes the
+   reload trigger.
+6. **Apply** — writes `preset = <selected>`, then the trigger file
    `~/.config/openchamber/preset-switcher-reload-requested`; the entrypoint
    watcher performs the authenticated `POST /api/config/reload`.
 
