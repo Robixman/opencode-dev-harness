@@ -543,6 +543,7 @@ mid-session.
 ├── scripts/verify-stack.sh     # acceptance gate (isolated by default, --live for primary)
 ├── scripts/build-images.sh     # build/push both production images (versioned tags, multi-arch)
 ├── scripts/release.sh          # cut a release: bump pins, build, verify, commit, tag
+├── scripts/bump-pin.sh         # bump one tool pin across every surface, then check
 ├── seed/project-preset.json    # seed presets (default: my-preset-glm-skills) merged into the image seed
 ├── seed/skills/                # preset skills preinstalled to the user level in the image seed
 ├── seed/pii-plugin/            # harness-pii plugin: tokenise request copy, restore output, vault, /restore
