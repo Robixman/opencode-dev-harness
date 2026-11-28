@@ -355,9 +355,13 @@ Caveats:
   **Settings → General → Environment variables** so they persist in
   `environment.json` inside the data dir.
 - **Preset Switcher panel**: the `extensions/preset-switcher` OpenChamber
-  extension (rail panel, v1.6.3) lists every preset, shows per-seat
-  model/effort/skills/MCPs, edits into a new preset via Save-as,
-  deletes user presets, and applies with a managed-OpenCode reload.
+  extension (rail panel, v1.7.0) lists every preset, shows per-seat
+  model/effort/skills/MCPs, saves edits in place for presets you made
+  (Save) or as a new preset (Save-as), deletes user presets, and applies
+  with a managed-OpenCode reload. Presets preseeded by the image
+  (`openai`, `opencode-go`, `default-go`, `my-preset-glm-skills`) can't be
+  overwritten or deleted — the entrypoint publishes their names in
+  `~/.config/openchamber/preset-switcher-preseeded.json` so the panel knows.
   The container installs it on every start and live-mounts the source
   over the image copy, so no rebuild is needed for panel edits.
   Details: `extensions/preset-switcher/README.md`.
