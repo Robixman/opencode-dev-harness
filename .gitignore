@@ -1,5 +1,7 @@
 # Local secrets
 .env
+# Hardened-stack local secrets (same per-developer treatment as .env)
+.env.harden
 
 # Local working copy of the stack. The tracked example is
 # docker-compose.pii.yml; each developer copies it to this general name and
