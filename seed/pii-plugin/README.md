@@ -142,7 +142,7 @@ name to the provider.
 Deployment note: restore travels over the HTTP transport. A provider that uses
 the experimental WebSocket transport is not covered by `http.response`;
 `tool.execute.before` still restores tool execution, but streamed assistant
-text on a WS transport can keep tokens. OpenCode v2.4.2 (the pinned version)
+text on a WS transport can keep tokens. OpenCode v2.4.6 (the pinned version)
 uses HTTP SSE for the catalog providers, and while output restore is on the
 plugin forces every provider's `settings.transport` to `"http"`
 (`HARNESS_PII_HTTP_ONLY=1`, default). Set it to `0` to let providers keep their

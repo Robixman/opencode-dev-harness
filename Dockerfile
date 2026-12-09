@@ -9,9 +9,9 @@ FROM node:24-bookworm-slim
 # effect until the image is rebuilt. ARGs without the prefix
 # (OMO_SLIM_PRESET, HARNESS_SMALL_MODEL*) are also runtime env vars applied by
 # the entrypoint on every start.
-ARG BUILD_OPENCODE_VERSION=2.4.2
-ARG BUILD_OPENCHAMBER_VERSION=2.8.1
-ARG BUILD_OMO_SLIM_VERSION=3.0.8
+ARG BUILD_OPENCODE_VERSION=2.4.6
+ARG BUILD_OPENCHAMBER_VERSION=2.9.1
+ARG BUILD_OMO_SLIM_VERSION=3.0.9
 # Chisle: always-on terse/YAGNI ruleset + skills + OpenCode v2 tool-output
 # compression plugin (native `Plugin.define` entrypoint, shipped upstream in
 # 3.12.0). Installed into the seed at build time; the entrypoint re-runs the

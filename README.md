@@ -6,19 +6,21 @@ Two containers that together run a complete OpenCode coding harness:
 
 | Component | Version | Role |
 |---|---|---|
-| [OpenCode](https://opencode.ai) | `2.4.2` (`@opencode/cli`) | the coding agent / TUI / server |
-| [OpenChamber](https://github.com/openchamber/openchamber) | `2.8.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
-| [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.8` | multi-agent orchestration plugin (orchestrator + specialists) |
+| [OpenCode](https://opencode.ai) | `2.4.6` (`@opencode/cli`) | the coding agent / TUI / server |
+| [OpenChamber](https://github.com/openchamber/openchamber) | `2.9.1` (`@openchamber/web`) | browser UI, sessions, terminals, project management |
+| [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) | `3.0.9` | multi-agent orchestration plugin (orchestrator + specialists) |
 | [Chisle](https://github.com/JayPokale/Chisle) | `3.14.2` | always-on terse/YAGNI ruleset + `/chisle` skill + OpenCode v2 tool-output compression plugin |
 | [Bun](https://bun.sh) | `1.4.4` | `bun`/`bunx` for plugin tooling and project runtimes |
 
-OpenCode is pinned to `2.4.2` together with OpenChamber `2.8.1`, which embeds
-the `2.4.2` client/schema (`@opencode/client`/`@opencode/schema`) — bump the
-two together whenever either moves. oh-my-opencode-slim `3.0.8` stays: it
-declares `engines: opencode >= 2.3.0` and imports the plugin API type-only, so
-it accepts 2.4.x; its OpenTUI `0.7` optional dependencies only affect TUI
-plugin renderers, which this serve-based stack never loads. Bump slim when it
-ships a release attested against the 2.4.x line.
+OpenCode is pinned to `2.4.6` together with OpenChamber `2.9.1`, which embeds
+the `2.4.6` client/schema (`@opencode/client`/`@opencode/schema`) — bump the
+two together whenever either moves. oh-my-opencode-slim `3.0.9` declares
+`engines: opencode >= 2.4.3` and imports the plugin API type-only, so it
+accepts the 2.4.x line; its OpenTUI `0.7` optional dependencies only affect TUI
+plugin renderers, which this serve-based stack never loads. OpenCode `2.5.0`
+is held: OpenChamber `2.9.1` still embeds the `2.4.6` client and neither
+project attests `2.5.0`, so it lands only after `scripts/verify-stack.sh`
+passes on it on a Docker host.
 
 The stack is **two images** built locally by Compose and running as two
 containers: the harness itself and a Presidio analyzer sidecar used for PII
